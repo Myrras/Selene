@@ -2,6 +2,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+import type { CellValue, Column } from "./types";
+
 export interface McpStatus {
   running: boolean;
   port: number;
@@ -26,4 +28,31 @@ export function mcpTokenGet(): Promise<string> {
 
 export function mcpTokenRegenerate(): Promise<string> {
   return invoke("mcp_token_regenerate");
+}
+
+export interface McpResultSet {
+  setIndex: number;
+  columns: Column[];
+  rows: CellValue[][];
+  affected: number | null;
+  totalRows: number;
+}
+
+/** Mirrors the Rust `McpTab` (serde camelCase). */
+export interface McpTab {
+  tabId: string;
+  title: string;
+  connectionId: string | null;
+  database: string | null;
+  status: string;
+  sql: string;
+  error: string | null;
+  elapsedMs: number | null;
+  truncated: boolean;
+  rolledBack: boolean;
+  resultSets: McpResultSet[];
+}
+
+export function mcpResultsSync(tabs: McpTab[]): Promise<void> {
+  return invoke("mcp_results_sync", { tabs });
 }

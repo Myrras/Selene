@@ -123,7 +123,7 @@ impl JsonExporter {
 /// - `Decimal` / `String` / `Uuid` / `Unsupported` → JSON string
 /// - `Bytes` → `0x`-prefixed hex string
 /// - `DateTime` → the ISO string
-pub(super) fn cell_to_json(value: &CellValue) -> Value {
+pub fn cell_to_json(value: &CellValue) -> Value {
     match value {
         CellValue::Null => Value::Null,
         CellValue::Bool(b) => Value::Bool(*b),
