@@ -21,6 +21,11 @@ when it merges.
   queries are never allowed on read-only connections.
 - **Query toasts.** Every query an agent runs shows a toast.
 
+### Fixed
+
+- Read-only connections now also block writes hidden in a batch without
+  semicolons (e.g. `SELECT 1 DELETE FROM t`) or inside a CTE.
+
 ## [1.5.0] - 2026-11-13
 
 ### Added
