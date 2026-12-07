@@ -239,3 +239,17 @@
   padding-top: var(--sp-3);
   border-top: 1px solid var(--border);
 }
+
+/* ── MCP tab ─────────────────────────────────────────────────────────────── */
+
+.inlineActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.tokenInput {
+  flex: 1 1 100%;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+}
