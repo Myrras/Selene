@@ -38,6 +38,7 @@ import {
   saveTabIfDirty,
 } from "./lib/fileActions";
 import { startFileSync } from "./lib/fsSync";
+import { startMcp } from "./lib/mcp";
 import { startSessionLostListener } from "./lib/sessionLost";
 import { useEditorStore } from "./state/editorStore";
 import { useSettingsStore } from "./state/settingsStore";
@@ -151,6 +152,7 @@ export default function App() {
     booted.current = true;
 
     let disposeSync: (() => void) | undefined;
+    let disposeMcp: (() => void) | undefined;
     let disposePersist: (() => void) | undefined;
     let disposeSessionLost: (() => void) | undefined;
 
@@ -174,10 +176,12 @@ export default function App() {
       // Baseline persistence on the restored state, then react to disk changes.
       disposePersist = startWorkspacePersistence();
       disposeSync = await startFileSync();
+      disposeMcp = await startMcp();
     })();
 
     return () => {
       disposeSync?.();
+      disposeMcp?.();
       disposePersist?.();
       disposeSessionLost?.();
     };

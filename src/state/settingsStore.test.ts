@@ -127,3 +127,15 @@ describe("settingsStore — multiTarget section", () => {
     expect(useSettingsStore.getState().multiTarget.maxParallelServers).toBe(4);
   });
 });
+
+describe("settingsStore — mcp section", () => {
+  it("defaults off and persists patches", () => {
+    expect(useSettingsStore.getState().mcp).toEqual({
+      enabled: false,
+      port: 47821,
+      maxRows: 200,
+    });
+    useSettingsStore.getState().set("mcp", { enabled: true });
+    expect((stored().mcp as { enabled: boolean }).enabled).toBe(true);
+  });
+});
