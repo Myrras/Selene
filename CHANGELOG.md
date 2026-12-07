@@ -10,6 +10,17 @@ when it merges.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP server.** Selene can run a built-in MCP server so a local AI agent can
+  read result tabs and run queries. Off by default; enable it in Settings → MCP
+  server, where you set the port and max rows, view the bearer token, and copy
+  the `claude mcp add` command.
+- **Per-connection MCP access.** In the connection dialog, choose whether the
+  agent may read results of open tabs, run queries, and write queries. Write
+  queries are never allowed on read-only connections.
+- **Query toasts.** Every query an agent runs shows a toast.
+
 ## [1.5.0] - 2026-11-13
 
 ### Added

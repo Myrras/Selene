@@ -205,6 +205,7 @@ Selene/
 │  ├─ lib.rs                   # Tauri builder, plugins, AppState, command registration
 │  ├─ state.rs                 # AppState: ConnectionStore + secret cache + sessions + running queries + fs watcher
 │  ├─ error.rs                 # IpcError (serde) ← CoreError, sanitized
+│  ├─ mcp/                     # in-app MCP server (rmcp HTTP): mod, results, query
 │  └─ commands/{connection,session,introspect,query,export,import,fs}.rs
 └─ src/                        # React + Vite frontend (presentation only)
    ├─ components/              # UI (SqlEditor, ResultsGrid, SchemaTree, FileTree, *Modal, …)
@@ -268,6 +269,11 @@ the snake_case Rust parameters.
 | `canonicalize_path`        | `{ path }`                                                                                  | `string`                                          |
 | `fs_watch`                 | `{ path }`                                                                                  | –                                                 |
 | `fs_unwatch`               | `{ path }`                                                                                  | –                                                 |
+| `mcp_configure`            | `{ enabled, port, maxRows }`                                                                | `McpStatus { running, port, error }`              |
+| `mcp_status`               | –                                                                                           | `McpStatus { running, port, error }`              |
+| `mcp_token_get`            | –                                                                                           | `string`                                          |
+| `mcp_token_regenerate`     | –                                                                                           | `string`                                          |
+| `mcp_results_sync`         | `{ tabs }`                                                                                  | –                                                 |
 
 **`query_run` streams over a `tauri::ipc::Channel<QueryEvent>`.** `QueryEvent` is
 tagged by a `kind` field with **camelCase** fields:
@@ -311,6 +317,21 @@ nullable }`, `CellValue` is adjacently tagged `{ "t": …, "v": … }`,
 
 `query_run` enforces the SQL guard server-side: a `Block` verdict (e.g. a
 non-SELECT on a read-only connection) is refused before execution.
+
+### MCP server
+
+- **Endpoint:** rmcp Streamable HTTP on `127.0.0.1:<port>/mcp` (loopback only).
+  Every request needs `Authorization: Bearer <token>`; the token lives in the
+  OS keychain. Off by default (`mcp_configure`).
+- **Tools:** `list_results`, `get_result` (tabs on connections with
+  `mcp.read_results`), `list_connections`, `run_query`.
+- **Access:** per connection via `ConnectionSpec.mcp` (`McpAccess { read_results,
+  run_queries, allow_writes }`). Re-read from the store and re-checked on every call.
+- **Guard:** read-only mode refuses any non-`Info` verdict; write mode
+  (`allow_writes` on a non-read-only connection) refuses only `Block`. Runs use
+  their own transient connection.
+- **Frontend:** pushes debounced tab snapshots via `mcp_results_sync`. Each
+  `run_query` emits `mcp:query`, which drives the toast.
 
 ## Build, run, test
 
