@@ -109,6 +109,7 @@ mod tests {
             },
             tls: TlsConfig::default(),
             read_only: false,
+            mcp: Default::default(),
         }
     }
 

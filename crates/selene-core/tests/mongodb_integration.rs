@@ -86,6 +86,7 @@ fn spec_for(port: u16) -> ConnectionSpec {
             trust_server_certificate: false,
         },
         read_only: false,
+        mcp: Default::default(),
     }
 }
 

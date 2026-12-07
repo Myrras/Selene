@@ -50,6 +50,7 @@ mod tests {
             auth: AuthMethod::None,
             tls: TlsConfig::default(),
             read_only: false,
+            mcp: Default::default(),
         }
     }
 
