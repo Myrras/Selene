@@ -13,6 +13,9 @@
 //! a string), and is intentionally conservative: when unsure it leans toward a
 //! higher warning level, never a lower one.
 //!
+//! Read-only mode adds a stricter pass: any write/DDL/exec keyword anywhere in
+//! the batch (outside strings, comments and quoted identifiers) blocks it.
+//!
 //! The verdict is advisory; the UI decides whether [`GuardLevel::Confirm`]
 //! prompts the user and [`GuardLevel::Block`] refuses outright.
 
@@ -173,7 +176,308 @@ pub fn classify(sql: &str, read_only: bool) -> GuardVerdict {
         }
     }
 
+    // The first-verb check above misses a write later in a statement: T-SQL
+    // needs no `;` (`SELECT 1 DELETE FROM t`) and a CTE can wrap a write. So
+    // read-only also scans the whole batch, once per dialect's lexing rules.
+    if read_only && level < GuardLevel::Block {
+        if let Some(kw) = LEXINGS
+            .iter()
+            .find_map(|lx| read_only_denied_keyword(&code_only(sql, *lx), lx.mysql_comments))
+        {
+            level = GuardLevel::Block;
+            reasons.push(format!("read-only: statement contains {kw}"));
+        }
+    }
+
     GuardVerdict { level, reasons }
+}
+
+/// Keywords that refuse a batch on a read-only connection wherever they appear
+/// outside strings, comments and quoted identifiers. `FOR UPDATE` and the like
+/// block too: a false positive is acceptable, a missed write is not.
+const READ_ONLY_DENIED: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "DROP",
+    "ALTER",
+    "CREATE",
+    "TRUNCATE",
+    "EXEC",
+    "EXECUTE",
+    "GRANT",
+    "REVOKE",
+    "DENY",
+    "BACKUP",
+    "RESTORE",
+    "INTO",
+    "CALL",
+    "COPY",
+    "REPLACE",
+    "UPSERT",
+    "VACUUM",
+    "REINDEX",
+    "ATTACH",
+    "DETACH",
+    "PRAGMA",
+    // T-SQL statements that write or act on the server without any of the
+    // above, and could follow a read in a `;`-free batch.
+    "DBCC",
+    "KILL",
+    "SHUTDOWN",
+    "RECONFIGURE",
+    "CHECKPOINT",
+    "ENABLE",
+    "DISABLE",
+    "RECEIVE",
+    "SEND",
+    "UPDATETEXT",
+    "WRITETEXT",
+    "SETUSER",
+    "OPENQUERY",
+    "OPENROWSET",
+    "OPENDATASOURCE",
+];
+
+/// The first [`READ_ONLY_DENIED`] keyword in `code` (output of [`code_only`]).
+///
+/// `INTO #tmp` is allowed (a session temp table, as in [`is_select_into`]) and
+/// `REPLACE(` is the string function, not MySQL/SQLite `REPLACE [INTO]`.
+/// `mysql` lexing reads `#tmp` as a comment, so there `INTO` only counts
+/// before `OUTFILE`/`DUMPFILE` (MySQL has no `SELECT … INTO <table>`).
+fn read_only_denied_keyword(code: &str, mysql: bool) -> Option<&'static str> {
+    let b = code.as_bytes();
+    let run_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut i = 0;
+    while i < b.len() {
+        if !run_byte(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && run_byte(b[i]) {
+            i += 1;
+        }
+        let run = &code[start..i];
+        // A literal can end where a keyword starts (`1DELETE`, `0xUPDATE`,
+        // `$DELETE`), so a run led by a digit or `$` matches on its suffix.
+        let suffix = b[start].is_ascii_digit() || b[start] == b'$';
+        let rest = code[i..].trim_start();
+        let next = rest.bytes().next();
+        let next_word = rest.split(|c: char| !c.is_ascii_alphanumeric()).next();
+        let into_file = next_word.is_some_and(|w| {
+            w.eq_ignore_ascii_case("OUTFILE") || w.eq_ignore_ascii_case("DUMPFILE")
+        });
+        for &kw in READ_ONLY_DENIED {
+            let hit = if suffix {
+                run.len() >= kw.len() && run[run.len() - kw.len()..].eq_ignore_ascii_case(kw)
+            } else {
+                run.eq_ignore_ascii_case(kw)
+            };
+            let exempt = (kw == "INTO" && (next == Some(b'#') || mysql && !into_file))
+                || (kw == "REPLACE" && next == Some(b'('));
+            if hit && !exempt {
+                return Some(kw);
+            }
+        }
+    }
+    None
+}
+
+/// How one SQL dialect lexes strings, quoted identifiers and comments.
+///
+/// The guard does not know the driver, so the read-only scan runs once per
+/// dialect in [`LEXINGS`] and blocks if any reading exposes a write keyword.
+/// A reading that hides less only adds false positives, never misses.
+#[derive(Clone, Copy)]
+struct Lexing {
+    /// `/* /* */ */` nests (T-SQL, PostgreSQL).
+    nested_comments: bool,
+    /// `\` escapes inside `'…'` and `"…"` (MySQL default).
+    backslash_escapes: bool,
+    /// MySQL: `#` comments, `--` needs trailing whitespace, `/*! … */` runs.
+    mysql_comments: bool,
+    /// PostgreSQL: `$tag$…$tag$` strings and backslash-escaping `E'…'`.
+    pg_strings: bool,
+    /// `[…]` is always a quoted identifier (T-SQL, SQLite).
+    bracket_idents: bool,
+}
+
+const LEXINGS: [Lexing; 5] = [
+    // T-SQL
+    Lexing {
+        nested_comments: true,
+        backslash_escapes: false,
+        mysql_comments: false,
+        pg_strings: false,
+        bracket_idents: true,
+    },
+    // SQLite
+    Lexing {
+        nested_comments: false,
+        backslash_escapes: false,
+        mysql_comments: false,
+        pg_strings: false,
+        bracket_idents: true,
+    },
+    // MySQL
+    Lexing {
+        nested_comments: false,
+        backslash_escapes: true,
+        mysql_comments: true,
+        pg_strings: false,
+        bracket_idents: false,
+    },
+    // MySQL with NO_BACKSLASH_ESCAPES
+    Lexing {
+        nested_comments: false,
+        backslash_escapes: false,
+        mysql_comments: true,
+        pg_strings: false,
+        bracket_idents: false,
+    },
+    // PostgreSQL
+    Lexing {
+        nested_comments: true,
+        backslash_escapes: false,
+        mysql_comments: false,
+        pg_strings: true,
+        bracket_idents: false,
+    },
+];
+
+/// `sql` with every string, quoted identifier and comment replaced by a space,
+/// as lexed by `lx`. Only the code the server would execute stays.
+fn code_only(sql: &str, lx: Lexing) -> String {
+    let b = sql.as_bytes();
+    let n = b.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut in_exec_comment = false;
+    let mut i = 0;
+    while i < n {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        let after = b.get(i + 2).copied();
+        let line_comment = (c == b'-'
+            && next == Some(b'-')
+            && (!lx.mysql_comments || after.is_none_or(|a| a <= b' ')))
+            || (lx.mysql_comments && c == b'#');
+        let skip_to = if line_comment {
+            Some(b[i..].iter().position(|&x| x == b'\n').map_or(n, |p| i + p))
+        } else if c == b'/' && next == Some(b'*') {
+            if lx.mysql_comments && after == Some(b'!') {
+                // MySQL runs the body of `/*! … */`: drop only the markers.
+                in_exec_comment = true;
+                Some(i + 3)
+            } else {
+                Some(block_comment_end(b, i, lx.nested_comments))
+            }
+        } else if in_exec_comment && c == b'*' && next == Some(b'/') {
+            in_exec_comment = false;
+            Some(i + 2)
+        } else if c == b'\'' {
+            Some(quoted_end(b, i, b'\'', lx.backslash_escapes))
+        } else if lx.pg_strings
+            && (c == b'E' || c == b'e')
+            && next == Some(b'\'')
+            && (i == 0 || !is_word_byte(b[i - 1]))
+        {
+            Some(quoted_end(b, i + 1, b'\'', true))
+        } else if c == b'"' {
+            Some(quoted_end(b, i, b'"', lx.backslash_escapes))
+        } else if c == b'`' {
+            Some(quoted_end(b, i, b'`', false))
+        } else if c == b'[' {
+            bracket_end(b, i, lx.bracket_idents)
+        } else if lx.pg_strings && c == b'$' {
+            dollar_quote_end(b, i)
+        } else {
+            None
+        };
+        match skip_to {
+            Some(end) => {
+                out.push(b' ');
+                i = end;
+            }
+            None => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// End (exclusive) of the quoted run opening at `open`. A doubled quote needs
+/// no special case: it closes and reopens, hiding the same bytes.
+fn quoted_end(b: &[u8], open: usize, quote: u8, backslash: bool) -> usize {
+    let mut i = open + 1;
+    while i < b.len() {
+        if backslash && b[i] == b'\\' {
+            i += 2;
+        } else if b[i] == quote {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
+/// End (exclusive) of the `/* … */` comment opening at `open`.
+fn block_comment_end(b: &[u8], open: usize, nested: bool) -> usize {
+    let mut depth = 1;
+    let mut i = open + 2;
+    while i + 1 < b.len() {
+        if b[i] == b'*' && b[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else if nested && b[i] == b'/' && b[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
+/// End (exclusive) of the `[…]` identifier opening at `open`. Outside T-SQL and
+/// SQLite a `[` is a subscript (PostgreSQL `j['a]']`), so only plain-name
+/// content counts as an identifier there.
+fn bracket_end(b: &[u8], open: usize, always: bool) -> Option<usize> {
+    let close = open + 1 + b[open + 1..].iter().position(|&x| x == b']')?;
+    let plain = b[open + 1..close]
+        .iter()
+        .all(|&x| is_word_byte(x) || matches!(x, b' ' | b'$' | b'#' | b'@'));
+    (always || plain).then_some(close + 1)
+}
+
+/// End (exclusive) of the PostgreSQL `$tag$ … $tag$` string opening at `open`.
+fn dollar_quote_end(b: &[u8], open: usize) -> Option<usize> {
+    if open > 0 && is_word_byte(b[open - 1]) {
+        return None;
+    }
+    let tag_len = b[open + 1..].iter().position(|&x| !is_word_byte(x))?;
+    if b[open + 1 + tag_len] != b'$' || b[open + 1].is_ascii_digit() {
+        return None;
+    }
+    let delim = &b[open..open + tag_len + 2];
+    let body = open + delim.len();
+    Some(
+        b[body..]
+            .windows(delim.len())
+            .position(|w| w == delim)
+            .map_or(b.len(), |p| body + p + delim.len()),
+    )
 }
 
 /// Whether `sql` is a batch the MSSQL driver can run via tiberius' `execute()`
@@ -1882,5 +2186,84 @@ mod tests {
         let (uses, remainder) = peel_leading_use("USE web02;").expect("USE peeled");
         assert_eq!(uses.len(), 1);
         assert!(remainder.trim().is_empty());
+    }
+
+    #[test]
+    fn read_only_blocks_writes_hidden_in_a_batch() {
+        for (sql, kw) in [
+            // T-SQL needs no `;` between statements.
+            ("SELECT 1 DELETE FROM dbo.T", "DELETE"),
+            ("SET NOCOUNT ON DROP TABLE t", "DROP"),
+            ("DECLARE @x int EXEC('x')", "EXEC"),
+            ("SELECT 1 UPDATE t SET a=1", "UPDATE"),
+            ("USE db DELETE FROM t", "DELETE"),
+            // A write wrapped in a CTE.
+            (
+                "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+                "DELETE",
+            ),
+            ("SELECT 1 DISABLE TRIGGER trg ON t", "DISABLE"),
+            ("SELECT * FROM t FOR UPDATE", "UPDATE"),
+        ] {
+            let v = classify(sql, true);
+            assert_eq!(v.level, GuardLevel::Block, "{sql}");
+            assert!(
+                v.reasons
+                    .contains(&format!("read-only: statement contains {kw}")),
+                "{sql}: {:?}",
+                v.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_scan_follows_each_dialects_quoting() {
+        for sql in [
+            // T-SQL: `--` inside an identifier is not a comment.
+            "SELECT \"x--\" DELETE FROM t",
+            "SELECT [it's] DELETE FROM t --'",
+            // T-SQL / PostgreSQL nest block comments.
+            "SELECT 1 /* /* */ ' */ DELETE FROM t --'",
+            // SQLite does not.
+            "SELECT 1 /* /* */ DELETE FROM t; -- */",
+            // MySQL backslash escapes, `#` comments, `--` needs a space.
+            "SELECT 'a\\'' ; DELETE FROM t; -- '",
+            "SELECT 1 # it's\n; DELETE FROM t; -- '",
+            "SELECT 1--1; DELETE FROM t",
+            "SELECT 1 /*! ; DELETE FROM t */",
+            // PostgreSQL dollar quotes and E-strings.
+            "SELECT $$ it's $$; DELETE FROM t; --'",
+            "SELECT E'\\'' ; DELETE FROM t; --'",
+            // A literal running into the keyword.
+            "SELECT 1DELETE FROM t",
+            "SELECT 1 INTO # x\nOUTFILE '/tmp/x'",
+        ] {
+            assert_eq!(classify(sql, true).level, GuardLevel::Block, "{sql}");
+        }
+    }
+
+    #[test]
+    fn read_only_scan_ignores_strings_comments_and_identifiers() {
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT [Update], \"delete\", `drop` FROM t",
+            "SELECT 'DELETE' AS a FROM t",
+            "SELECT a FROM t -- drop\n",
+            "SELECT a /* exec */ FROM t",
+            "SELECT REPLACE(a, 'x', 'y') FROM t",
+            "SELECT a INTO #tmp FROM t",
+            "SELECT a INTO #tmp\nFROM t\nSELECT * FROM #tmp",
+            "SELECT deleted_at, updated FROM t",
+        ] {
+            let v = classify(sql, true);
+            assert_eq!(v.level, GuardLevel::Info, "{sql}: {:?}", v.reasons);
+        }
+    }
+
+    #[test]
+    fn write_mode_is_unchanged_by_the_read_only_scan() {
+        let v = classify_rw("UPDATE t SET a = 1 WHERE id = 1");
+        assert_eq!(v.level, GuardLevel::Confirm);
+        assert_eq!(v.reasons, vec!["UPDATE modifies data".to_string()]);
     }
 }
