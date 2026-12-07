@@ -84,8 +84,8 @@ impl Default for McpState {
         Self {
             config: Mutex::new(McpConfig {
                 enabled: false,
-                port: 7531,
-                max_rows: 1000,
+                port: 47821,
+                max_rows: 200,
             }),
             results: RwLock::new(Vec::new()),
             token: SharedToken::default(),
