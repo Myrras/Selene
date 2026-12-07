@@ -46,6 +46,12 @@ uuid = { workspace = true, features = ["v4"] }
 # `tracing-subscriber`. Never used to log SQL text, row data, or secrets above
 # TRACE/DEBUG (see `commands` docs).
 tracing = { workspace = true, features = ["log"] }
+# In-app MCP server (official Rust SDK) over streamable HTTP, served by axum on
+# loopback only. Off by default; see `mcp/mod.rs`.
+rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# `CancellationToken` stops the MCP server and its sessions.
+tokio-util.workspace = true
 
 [dev-dependencies]
 # Hermetic temp directories for the ConnectionStore round-trip tests.
