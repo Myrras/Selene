@@ -6,12 +6,14 @@
 //! own transient connection, never a UI tab's session, and emits `mcp:query`
 //! so the user sees what the agent did. SQL text and rows are never logged.
 
-use std::time::Instant;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::{schemars, tool, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{schemars, tool, tool_router, RoleServer};
 use selene_core::export::cell_to_json;
 use selene_core::{
     classify_for, driver_for, CancelToken, CellValue, Column, ConnectionSpec, CoreError, DriverId,
@@ -20,6 +22,7 @@ use selene_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
+use tokio_util::sync::CancellationToken;
 
 use super::{McpState, SeleneMcp};
 use crate::error::IpcError;
@@ -168,32 +171,83 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
 }
 
-/// Run `sql` on a transient connection, dropped on return. Returns the outcome
-/// and the database the batch ended in (when the driver reports one).
+/// Upper bound for one agent query, connect included.
+// shortcut: fixed timeout, make it a setting if users ask
+const MCP_QUERY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Why a limited run stopped early.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    Cancelled,
+    TimedOut,
+}
+
+/// Drive `fut` until it ends, the request is cancelled or `limit` elapses. On
+/// an early stop `cancel` is tripped and `fut` is dropped, which drops the
+/// transient connection it owns.
+async fn with_limits<T>(
+    fut: impl Future<Output = T>,
+    ct: &CancellationToken,
+    limit: Duration,
+    cancel: &CancelToken,
+) -> Result<T, Stop> {
+    let stop = tokio::select! {
+        out = fut => return Ok(out),
+        _ = ct.cancelled() => Stop::Cancelled,
+        _ = tokio::time::sleep(limit) => Stop::TimedOut,
+    };
+    cancel.cancel();
+    Err(stop)
+}
+
+/// Run `sql` on a transient connection, dropped on every path. Returns the
+/// outcome and the database the batch ended in (when the driver reports one).
 async fn execute(
     state: &AppState,
     spec: &ConnectionSpec,
     database: Option<&str>,
     sql: &str,
     sink: &mut CollectSink,
+    ct: &CancellationToken,
+    limit: Duration,
 ) -> Result<(ExecOutcome, Option<String>), String> {
-    let secret = state
-        .cached_secret(&spec.id)
-        .map_err(core_msg)?
-        .ok_or("no stored password — connect to it once in Selene first")?;
-    let driver = driver_for(spec.driver).map_err(core_msg)?;
-    let mut conn = driver.connect(spec, &secret).await.map_err(core_msg)?;
-    if let Some(db) = database {
-        conn.use_database(db).await.map_err(core_msg)?;
+    let cancel = CancelToken::new();
+    let run = async {
+        let secret = state
+            .cached_secret(&spec.id)
+            .map_err(core_msg)?
+            .ok_or("no stored password — connect to it once in Selene first")?;
+        let driver = driver_for(spec.driver).map_err(core_msg)?;
+        let mut conn = driver.connect(spec, &secret).await.map_err(core_msg)?;
+        if let Some(db) = database {
+            match conn.use_database(db).await {
+                Ok(()) => {}
+                // No in-session switch (Postgres, SQLite): connect to it instead.
+                Err(CoreError::Unsupported(_)) => {
+                    drop(conn);
+                    let spec = ConnectionSpec {
+                        database: Some(db.to_string()),
+                        ..spec.clone()
+                    };
+                    conn = driver.connect(&spec, &secret).await.map_err(core_msg)?;
+                }
+                Err(e) => return Err(core_msg(e)),
+            }
+        }
+        // The default options bound how much the driver streams (as `query_run`);
+        // the sink then keeps only `max_rows` per set.
+        let outcome = conn
+            .execute(sql, &ExecOptions::default(), sink, &cancel)
+            .await
+            .map_err(core_msg)?;
+        let current = conn.current_database().await.ok().filter(|d| !d.is_empty());
+        Ok((outcome, current))
+    };
+    match with_limits(run, ct, limit, &cancel).await {
+        Ok(res) => res,
+        Err(Stop::Cancelled) => Err("query cancelled".into()),
+        Err(Stop::TimedOut) => Err(format!("query timed out after {} s", limit.as_secs())),
     }
-    // The default options bound how much the driver streams (as `query_run`);
-    // the sink then keeps only `max_rows` per set.
-    let outcome = conn
-        .execute(sql, &ExecOptions::default(), sink, &CancelToken::new())
-        .await
-        .map_err(core_msg)?;
-    let current = conn.current_database().await.ok().filter(|d| !d.is_empty());
-    Ok((outcome, current))
 }
 
 #[tool_router(router = query_router, vis = "pub(crate)")]
@@ -230,7 +284,11 @@ impl SeleneMcp {
     #[tool(
         description = "Run a SQL batch on a Selene connection (id or exact name), optionally in `database`. Read-only unless the user allowed writes on that connection. Returns result sets as JSON, rows capped per set (see totalRows/truncated)."
     )]
-    async fn run_query(&self, Parameters(args): Parameters<RunQueryArgs>) -> CallToolResult {
+    async fn run_query(
+        &self,
+        Parameters(args): Parameters<RunQueryArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let started = Instant::now();
         let state = self.app.state::<AppState>();
 
@@ -263,7 +321,16 @@ impl SeleneMcp {
             .expect("mcp config lock")
             .max_rows as usize;
         let mut sink = CollectSink::new(max_rows);
-        let result = execute(&state, spec, args.database.as_deref(), &args.sql, &mut sink).await;
+        let result = execute(
+            &state,
+            spec,
+            args.database.as_deref(),
+            &args.sql,
+            &mut sink,
+            &ctx.ct,
+            MCP_QUERY_TIMEOUT,
+        )
+        .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let rows = sink.total_rows();
 
@@ -349,6 +416,31 @@ mod tests {
         assert!(check_guard(d, update, Access::ReadWrite).is_ok());
         assert!(check_guard(d, select, Access::ReadOnly).is_ok());
         assert!(check_guard(d, select, Access::ReadWrite).is_ok());
+    }
+
+    #[tokio::test]
+    async fn limits_time_out_cancel_and_pass_through() {
+        let ct = CancellationToken::new();
+        let tiny = Duration::from_millis(20);
+        let never = std::future::pending::<()>();
+
+        let cancel = CancelToken::new();
+        let r = with_limits(never, &ct, tiny, &cancel).await;
+        assert_eq!(r, Err(Stop::TimedOut));
+        assert!(cancel.is_cancelled());
+
+        let done = with_limits(async { 7 }, &ct, tiny, &CancelToken::new()).await;
+        assert_eq!(done, Ok(7));
+
+        ct.cancel();
+        let r = with_limits(
+            std::future::pending::<()>(),
+            &ct,
+            tiny * 100,
+            &CancelToken::new(),
+        )
+        .await;
+        assert_eq!(r, Err(Stop::Cancelled));
     }
 
     #[test]

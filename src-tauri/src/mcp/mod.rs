@@ -75,7 +75,13 @@ impl Running {
     async fn stop(self) {
         self.cancel.cancel();
         // Wait (bounded) so a restart on the same port finds it free.
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.task).await;
+        let mut task = self.task;
+        if tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
     }
 }
 
@@ -97,31 +103,40 @@ impl Default for McpState {
 impl McpState {
     /// The bearer token, loaded from the keychain or created on first use.
     fn ensure_token(&self) -> Result<String, CoreError> {
-        if let Some(t) = self.token.read().expect("mcp token lock").as_ref() {
+        // One write lock across check and create, so two callers cannot both mint a token.
+        let mut slot = self.token.write().expect("mcp token lock");
+        if let Some(t) = slot.as_ref() {
             return Ok(t.expose().to_string());
         }
-        match KeychainStore::new().get_secret(TOKEN_KEY)? {
-            Some(t) => {
-                let out = t.expose().to_string();
-                *self.token.write().expect("mcp token lock") = Some(t);
-                Ok(out)
+        let secret = match KeychainStore::new().get_secret(TOKEN_KEY)? {
+            Some(t) => t,
+            None => {
+                let secret = Secret::new(new_token());
+                KeychainStore::new().set_secret(TOKEN_KEY, &secret)?;
+                secret
             }
-            None => self.regenerate_token(),
-        }
+        };
+        let out = secret.expose().to_string();
+        *slot = Some(secret);
+        Ok(out)
     }
 
     /// Store a fresh token; the old one stops working immediately.
     fn regenerate_token(&self) -> Result<String, CoreError> {
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let token = new_token();
         let secret = Secret::new(token.clone());
         KeychainStore::new().set_secret(TOKEN_KEY, &secret)?;
         *self.token.write().expect("mcp token lock") = Some(secret);
         Ok(token)
     }
+}
+
+fn new_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 /// The MCP server handler. One instance per MCP session.
@@ -235,6 +250,9 @@ pub async fn mcp_configure(
         port,
         max_rows,
     };
+    if !enabled {
+        state.results.write().expect("mcp results lock").clear();
+    }
     let mut slot = state.server.lock().await;
     if let Some(r) = slot.running.take() {
         if enabled && r.port == port {
