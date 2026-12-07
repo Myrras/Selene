@@ -96,6 +96,7 @@ async fn start_mssql() -> Fixture {
             trust_server_certificate: true,
         },
         read_only: false,
+        mcp: Default::default(),
     };
 
     let driver = driver_for(DriverId::Mssql).expect("mssql driver compiled in");
@@ -142,6 +143,7 @@ fn spec_for(port: u16) -> ConnectionSpec {
             trust_server_certificate: true,
         },
         read_only: false,
+        mcp: Default::default(),
     }
 }
 

@@ -381,4 +381,37 @@ describe("ConnectionDialog", () => {
       expect(mockSave).not.toHaveBeenCalled();
     });
   });
+
+  describe("MCP access", () => {
+    it("saves the toggles into spec.mcp", async () => {
+      const user = userEvent.setup();
+      renderDialog();
+      await user.type(screen.getByLabelText("Host"), "db.example.invalid");
+      await user.type(screen.getByLabelText("Username"), "report_reader");
+      await user.click(screen.getByRole("checkbox", { name: /read results/ }));
+      await user.click(
+        screen.getByRole("checkbox", { name: /^Let MCP run queries/ }),
+      );
+      await user.click(screen.getByRole("checkbox", { name: /Allow write/ }));
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      expect(mockSave.mock.calls[0][0].mcp).toEqual({
+        read_results: true,
+        run_queries: true,
+        allow_writes: true,
+      });
+    });
+
+    it("disables write queries when read-only or run queries is off", async () => {
+      const user = userEvent.setup();
+      renderDialog();
+      const write = screen.getByRole("checkbox", { name: /Allow write/ });
+      expect(write).toBeDisabled();
+      await user.click(
+        screen.getByRole("checkbox", { name: /^Let MCP run queries/ }),
+      );
+      expect(write).toBeEnabled();
+      await user.click(screen.getByRole("checkbox", { name: /Read-only/ }));
+      expect(write).toBeDisabled();
+    });
+  });
 });

@@ -374,6 +374,14 @@ export interface ConnectionSpec {
   auth: AuthMethod;
   tls: TlsConfig;
   read_only: boolean;
+  mcp?: McpAccess;
+}
+
+/** Per-connection MCP access flags (all off by default). */
+export interface McpAccess {
+  read_results: boolean;
+  run_queries: boolean;
+  allow_writes: boolean;
 }
 
 /** Per-driver capability flags (snake_case fields). Gates UI features. */

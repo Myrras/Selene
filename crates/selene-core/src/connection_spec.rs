@@ -119,6 +119,18 @@ pub struct ConnectionSpec {
     /// connection (a defence-in-depth toggle for production servers).
     #[serde(default)]
     pub read_only: bool,
+    /// What the in-app MCP server may do on this connection (all off by default).
+    #[serde(default)]
+    pub mcp: McpAccess,
+}
+
+/// Per-connection MCP access flags.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct McpAccess {
+    pub read_results: bool,
+    pub run_queries: bool,
+    pub allow_writes: bool,
 }
 
 impl ConnectionSpec {
@@ -135,5 +147,32 @@ impl ConnectionSpec {
             }
             AuthMethod::None => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    const OLD: &str =
+        r#"{"id":"a","name":"n","driver":"mssql","host":"h","auth":{"method":"none"}}"#;
+
+    #[test]
+    fn old_spec_without_mcp_has_all_flags_off() {
+        let s: ConnectionSpec = serde_json::from_str(OLD).unwrap();
+        assert_eq!(s.mcp, McpAccess::default());
+    }
+
+    #[test]
+    fn mcp_flags_round_trip() {
+        let mut s: ConnectionSpec = serde_json::from_str(OLD).unwrap();
+        s.mcp = McpAccess {
+            read_results: true,
+            run_queries: true,
+            allow_writes: false,
+        };
+        let back: ConnectionSpec =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.mcp, s.mcp);
     }
 }

@@ -497,6 +497,7 @@ mod tests {
             },
             tls: Default::default(),
             read_only: false,
+            mcp: Default::default(),
         }
     }
 
