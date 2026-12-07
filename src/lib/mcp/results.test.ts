@@ -24,6 +24,8 @@ describe("buildMcpTabs", () => {
     const result = {
       status: "done",
       sql: "select 1",
+      connectionId: "c1",
+      database: "db",
       error: null,
       elapsedMs: 5,
       truncated: true,
@@ -57,6 +59,20 @@ describe("buildMcpTabs", () => {
     });
     expect(out[0].resultSets[0].rows).toEqual([[1], [2]]);
     expect(out[0].resultSets[0].totalRows).toBe(3);
+  });
+});
+
+describe("buildMcpTabs connection", () => {
+  it("uses the run's connection after the tab switches connection", () => {
+    const moved = { ...tab("1", "sql"), connectionId: "B" } as EditorTab;
+    const r = {
+      status: "done",
+      connectionId: "A",
+      database: "dbA",
+      resultSets: [],
+    } as unknown as ResultState;
+    const [out] = buildMcpTabs({ tabs: [moved], results: { "1": r } }, 10);
+    expect(out).toMatchObject({ connectionId: "A", database: "dbA" });
   });
 });
 

@@ -156,6 +156,18 @@ describe("editorStore result reducers", () => {
     expect(result(id).resultSets[0].affected).toBe(12);
   });
 
+  it("resetResult records the run's connection/database; switching later keeps them", () => {
+    const id = freshTab();
+    const s = () => useEditorStore.getState();
+    s().setTabConnection(id, "A");
+    s().resetResult(id, "select 1");
+    const { connectionId, database } = result(id);
+    expect(connectionId).toBe("A");
+    s().setTabConnection(id, "B");
+    expect(result(id).connectionId).toBe("A");
+    expect(result(id).database).toBe(database);
+  });
+
   it("resetResult clears rows, columns, status, error and assigns a new runId", () => {
     const id = freshTab();
     const s = () => useEditorStore.getState();
