@@ -128,7 +128,6 @@ impl McpState {
 #[derive(Clone)]
 pub struct SeleneMcp {
     // Read by the tools added in later slices.
-    #[allow(dead_code)]
     pub app: AppHandle,
 }
 
