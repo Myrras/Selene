@@ -39,26 +39,47 @@ export function buildMcpTabs(
     });
 }
 
+/** Cheap change key: ignores the SQL buffer and in-flight row appends. */
+export function mcpSyncKey(s: Pick<EditorState, "tabs" | "results">): string {
+  return s.tabs
+    .map((t) => {
+      const r = s.results[t.id];
+      return [
+        t.id,
+        t.title,
+        t.kind,
+        t.connectionId,
+        t.currentDatabase,
+        r?.runId,
+        r?.status,
+        r && r.status !== "running" ? r.rev : "",
+      ].join("\u0001");
+    })
+    .join("\u0002");
+}
+
 export function startResultsSync(): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let pushedKey: string | undefined;
   const push = () => {
     timer = undefined;
     const { enabled, maxRows } = useSettingsStore.getState().mcp;
     if (!enabled) return;
-    void mcpResultsSync(buildMcpTabs(useEditorStore.getState(), maxRows)).catch(
-      () => {},
-    );
+    const state = useEditorStore.getState();
+    pushedKey = mcpSyncKey(state);
+    void mcpResultsSync(buildMcpTabs(state, maxRows)).catch(() => {});
   };
   const schedule = () => {
     clearTimeout(timer);
     timer = setTimeout(push, DEBOUNCE_MS);
   };
-  // Row appends mutate in place and bump `rev`; `results` itself changes
-  // reference on status/set changes, which is what we key on. Debounce covers
-  // the streaming tail.
-  const unsubEditor = useEditorStore.subscribe(schedule);
+  const unsubEditor = useEditorStore.subscribe((s) => {
+    if (mcpSyncKey(s) !== pushedKey) schedule();
+  });
   const unsubSettings = useSettingsStore.subscribe((s, prev) => {
-    if (s.mcp !== prev.mcp) schedule();
+    if (s.mcp === prev.mcp) return;
+    pushedKey = undefined; // settings changed: force a re-push
+    schedule();
   });
   return () => {
     clearTimeout(timer);
