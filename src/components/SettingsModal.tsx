@@ -186,6 +186,45 @@ function SettingTextarea({
   );
 }
 
+/** Number input that edits a local draft and commits (clamped) on blur or Enter; junk reverts. */
+function DraftNumberInput({
+  label,
+  min,
+  max,
+  stored,
+  onCommit,
+}: {
+  label: string;
+  min: number;
+  max: number;
+  stored: number;
+  onCommit: (n: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(stored));
+  useEffect(() => setDraft(String(stored)), [stored]);
+  const commit = () => {
+    const n = Math.round(Number(draft));
+    if (draft.trim() === "" || !Number.isFinite(n))
+      return setDraft(String(stored));
+    const c = Math.min(max, Math.max(min, n));
+    setDraft(String(c));
+    if (c !== stored) onCommit(c);
+  };
+  return (
+    <input
+      type="number"
+      aria-label={label}
+      min={min}
+      max={max}
+      className={styles.select}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === "Enter" && commit()}
+    />
+  );
+}
+
 /** MCP server settings: toggle, port, row cap, status, token and the `claude mcp add` command. */
 function McpPanel() {
   const mcp = useSettingsStore((st) => st.mcp);
@@ -206,10 +245,6 @@ function McpPanel() {
       .writeText(text)
       .then(() => toastSuccess(`${what} copied`))
       .catch((e) => toastError("Copy failed", asIpcError(e).message));
-  const num = (v: string, min: number, max: number, fallback: number) => {
-    const n = Math.round(Number(v));
-    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
-  };
 
   return (
     <section className={styles.section}>
@@ -222,34 +257,22 @@ function McpPanel() {
       />
       <div className={styles.row}>
         <span className={styles.rowLabel}>Port</span>
-        <input
-          type="number"
-          aria-label="Port"
+        <DraftNumberInput
+          label="Port"
           min={1024}
           max={65535}
-          className={styles.select}
-          value={mcp.port}
-          onChange={(e) =>
-            setSection("mcp", {
-              port: num(e.target.value, 1024, 65535, mcp.port),
-            })
-          }
+          stored={mcp.port}
+          onCommit={(n) => setSection("mcp", { port: n })}
         />
       </div>
       <div className={styles.row}>
         <span className={styles.rowLabel}>Max rows returned</span>
-        <input
-          type="number"
-          aria-label="Max rows returned"
+        <DraftNumberInput
+          label="Max rows returned"
           min={1}
           max={10000}
-          className={styles.select}
-          value={mcp.maxRows}
-          onChange={(e) =>
-            setSection("mcp", {
-              maxRows: num(e.target.value, 1, 10000, mcp.maxRows),
-            })
-          }
+          stored={mcp.maxRows}
+          onCommit={(n) => setSection("mcp", { maxRows: n })}
         />
       </div>
       <p className={styles.rowHelp} role="status">

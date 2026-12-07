@@ -59,4 +59,27 @@ describe("SettingsModal MCP tab", () => {
       'claude mcp add --transport http selene http://127.0.0.1:5000/mcp --header "Authorization: Bearer tok123"',
     );
   });
+
+  it("port commits on blur only, not per keystroke", async () => {
+    const set = vi.spyOn(useSettingsStore.getState(), "set");
+    await openMcp();
+    const input = screen.getByLabelText("Port");
+    await userEvent.clear(input);
+    await userEvent.type(input, "8080");
+    expect(input).toHaveValue(8080);
+    expect(set).not.toHaveBeenCalled();
+    await userEvent.tab();
+    expect(useSettingsStore.getState().mcp.port).toBe(8080);
+    expect(set).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalid text reverts on blur", async () => {
+    await openMcp();
+    const stored = useSettingsStore.getState().mcp.maxRows;
+    const input = screen.getByLabelText("Max rows returned");
+    await userEvent.clear(input);
+    await userEvent.tab();
+    expect(input).toHaveValue(stored);
+    expect(useSettingsStore.getState().mcp.maxRows).toBe(stored);
+  });
 });
