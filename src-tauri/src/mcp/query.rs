@@ -171,10 +171,6 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
 }
 
-/// Upper bound for one agent query, connect included.
-// shortcut: fixed timeout, make it a setting if users ask
-const MCP_QUERY_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// Why a limited run stopped early.
 #[derive(Debug, PartialEq, Eq)]
 enum Stop {
@@ -313,13 +309,15 @@ impl SeleneMcp {
             return tool_error(reason);
         }
 
-        let max_rows = self
-            .app
-            .state::<McpState>()
-            .config
-            .lock()
-            .expect("mcp config lock")
-            .max_rows as usize;
+        let (max_rows, timeout_secs) = {
+            let cfg = *self
+                .app
+                .state::<McpState>()
+                .config
+                .lock()
+                .expect("mcp config lock");
+            (cfg.max_rows as usize, cfg.query_timeout_secs)
+        };
         let mut sink = CollectSink::new(max_rows);
         let result = execute(
             &state,
@@ -328,7 +326,7 @@ impl SeleneMcp {
             &args.sql,
             &mut sink,
             &ctx.ct,
-            MCP_QUERY_TIMEOUT,
+            Duration::from_secs(u64::from(timeout_secs)),
         )
         .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;

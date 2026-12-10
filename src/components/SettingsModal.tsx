@@ -275,6 +275,16 @@ function McpPanel() {
           onCommit={(n) => setSection("mcp", { maxRows: n })}
         />
       </div>
+      <div className={styles.row}>
+        <span className={styles.rowLabel}>Query timeout (seconds)</span>
+        <DraftNumberInput
+          label="Query timeout (seconds)"
+          min={5}
+          max={3600}
+          stored={mcp.queryTimeoutSecs}
+          onCommit={(n) => setSection("mcp", { queryTimeoutSecs: n })}
+        />
+      </div>
       <p className={styles.rowHelp} role="status">
         {status?.error
           ? `Error: ${status.error}`

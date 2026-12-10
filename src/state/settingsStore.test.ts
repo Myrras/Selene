@@ -134,6 +134,7 @@ describe("settingsStore — mcp section", () => {
       enabled: false,
       port: 47821,
       maxRows: 200,
+      queryTimeoutSecs: 120,
     });
     useSettingsStore.getState().set("mcp", { enabled: true });
     expect((stored().mcp as { enabled: boolean }).enabled).toBe(true);

@@ -46,6 +46,7 @@ pub struct McpConfig {
     pub enabled: bool,
     pub port: u16,
     pub max_rows: u32,
+    pub query_timeout_secs: u32,
 }
 
 /// Tauri managed state for the MCP server.
@@ -92,6 +93,7 @@ impl Default for McpState {
                 enabled: false,
                 port: 47821,
                 max_rows: 200,
+                query_timeout_secs: 120,
             }),
             results: RwLock::new(Vec::new()),
             token: SharedToken::default(),
@@ -244,11 +246,13 @@ pub async fn mcp_configure(
     enabled: bool,
     port: u16,
     max_rows: u32,
+    query_timeout_secs: u32,
 ) -> Result<McpStatus, IpcError> {
     *state.config.lock().expect("mcp config lock") = McpConfig {
         enabled,
         port,
         max_rows,
+        query_timeout_secs: query_timeout_secs.clamp(5, 3600),
     };
     if !enabled {
         state.results.write().expect("mcp results lock").clear();

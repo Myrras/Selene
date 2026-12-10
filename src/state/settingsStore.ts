@@ -125,6 +125,8 @@ export interface Settings {
     port: number;
     /** Max rows returned to an MCP client per query. */
     maxRows: number;
+    /** Upper bound for one MCP query, in seconds. */
+    queryTimeoutSecs: number;
   };
 }
 
@@ -186,7 +188,7 @@ const DEFAULTS: Settings = {
     maxParallelServers: 4,
     pauseFailurePercent: 10,
   },
-  mcp: { enabled: false, port: 47821, maxRows: 200 },
+  mcp: { enabled: false, port: 47821, maxRows: 200, queryTimeoutSecs: 120 },
 };
 
 const STORAGE_KEY = "selene.settings";

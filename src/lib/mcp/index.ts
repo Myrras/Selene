@@ -13,10 +13,11 @@ export const useMcpStatus = create<{ status: McpStatus | null }>(() => ({
 }));
 
 async function apply(): Promise<void> {
-  const { enabled, port, maxRows } = useSettingsStore.getState().mcp;
+  const { enabled, port, maxRows, queryTimeoutSecs } =
+    useSettingsStore.getState().mcp;
   try {
     useMcpStatus.setState({
-      status: await mcpConfigure(enabled, port, maxRows),
+      status: await mcpConfigure(enabled, port, maxRows, queryTimeoutSecs),
     });
   } catch (e) {
     useMcpStatus.setState({

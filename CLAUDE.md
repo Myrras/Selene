@@ -269,7 +269,7 @@ the snake_case Rust parameters.
 | `canonicalize_path`        | `{ path }`                                                                                  | `string`                                          |
 | `fs_watch`                 | `{ path }`                                                                                  | –                                                 |
 | `fs_unwatch`               | `{ path }`                                                                                  | –                                                 |
-| `mcp_configure`            | `{ enabled, port, maxRows }`                                                                | `McpStatus { running, port, error }`              |
+| `mcp_configure`            | `{ enabled, port, maxRows, queryTimeoutSecs }`                                              | `McpStatus { running, port, error }`              |
 | `mcp_status`               | –                                                                                           | `McpStatus { running, port, error }`              |
 | `mcp_token_get`            | –                                                                                           | `string`                                          |
 | `mcp_token_regenerate`     | –                                                                                           | `string`                                          |
@@ -324,7 +324,7 @@ non-SELECT on a read-only connection) is refused before execution.
   Every request needs `Authorization: Bearer <token>`; the token lives in the
   OS keychain. Off by default (`mcp_configure`).
 - **Tools:** `list_results`, `get_result` (tabs on connections with
-  `mcp.read_results`), `list_connections`, `run_query`.
+  `mcp.read_results`), `list_connections`, `run_query` (timeout: `queryTimeoutSecs`, clamped 5-3600 s, default 120).
 - **Access:** per connection via `ConnectionSpec.mcp` (`McpAccess { read_results,
   run_queries, allow_writes }`). Re-read from the store and re-checked on every call.
 - **Guard:** read-only mode refuses any non-`Info` verdict; write mode

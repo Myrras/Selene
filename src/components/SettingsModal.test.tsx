@@ -73,6 +73,16 @@ describe("SettingsModal MCP tab", () => {
     expect(set).toHaveBeenCalledTimes(1);
   });
 
+  it("query timeout commits on blur", async () => {
+    await openMcp();
+    const input = screen.getByLabelText("Query timeout (seconds)");
+    expect(input).toHaveValue(120);
+    await userEvent.clear(input);
+    await userEvent.type(input, "30");
+    await userEvent.tab();
+    expect(useSettingsStore.getState().mcp.queryTimeoutSecs).toBe(30);
+  });
+
   it("invalid text reverts on blur", async () => {
     await openMcp();
     const stored = useSettingsStore.getState().mcp.maxRows;

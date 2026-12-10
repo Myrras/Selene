@@ -14,8 +14,9 @@ export function mcpConfigure(
   enabled: boolean,
   port: number,
   maxRows: number,
+  queryTimeoutSecs: number,
 ): Promise<McpStatus> {
-  return invoke("mcp_configure", { enabled, port, maxRows });
+  return invoke("mcp_configure", { enabled, port, maxRows, queryTimeoutSecs });
 }
 
 export function mcpStatus(): Promise<McpStatus> {
