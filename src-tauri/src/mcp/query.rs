@@ -6,8 +6,10 @@
 //! own transient connection, never a UI tab's session, and emits `mcp:query`
 //! so the user sees what the agent did. SQL text and rows are never logged.
 
+use std::collections::VecDeque;
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use rmcp::handler::server::wrapper::Parameters;
@@ -56,6 +58,31 @@ pub struct RunQueryArgs {
     /// Database to switch to before running, if any.
     #[serde(default)]
     pub database: Option<String>,
+    /// Rows per result set in the first page (default: the configured max rows).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Return every row of every set. Can be a very large payload.
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct GetQueryRowsArgs {
+    /// `resultId` returned by `run_query`.
+    pub result_id: String,
+    /// Result set to page; omit for all sets.
+    #[serde(default)]
+    pub set_index: Option<usize>,
+    /// First row to return (default 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Rows to return (default: the configured max rows).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Return every row from `offset`. Can be a very large payload.
+    #[serde(default)]
+    pub all: bool,
 }
 
 /// What the agent may do on one connection.
@@ -107,9 +134,8 @@ fn check_guard(
     })
 }
 
-/// One result set as returned to the agent.
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// One result set as collected (all rows the driver streamed).
+#[derive(Debug, Default)]
 struct SetOut {
     set_index: usize,
     columns: Vec<Value>,
@@ -119,18 +145,84 @@ struct SetOut {
     affected: Option<u64>,
 }
 
-/// Collects rows as plain JSON, keeping at most `cap` per set but counting all.
+/// Window `[start, end)` of a page plus `hasMore`/`nextOffset`.
+fn page_bounds(
+    total: usize,
+    offset: usize,
+    limit: usize,
+    all: bool,
+) -> (usize, usize, Option<usize>) {
+    let start = offset.min(total);
+    let end = if all {
+        total
+    } else {
+        start.saturating_add(limit).min(total)
+    };
+    (start, end, (end < total).then_some(end))
+}
+
+/// One page of a set in the shared paging shape.
+fn page_json(set: &SetOut, offset: usize, limit: usize, all: bool) -> Value {
+    let (start, end, next) = page_bounds(set.rows.len(), offset, limit, all);
+    json!({
+        "setIndex": set.set_index,
+        "columns": set.columns,
+        "offset": start,
+        "rows": &set.rows[start..end],
+        "totalRows": set.total_rows,
+        "hasMore": next.is_some(),
+        "nextOffset": next,
+        "truncated": set.truncated,
+        "affected": set.affected,
+    })
+}
+
+const CACHE_SIZE: usize = 10;
+
+/// A finished run kept for `get_query_rows`.
+struct CachedResult {
+    id: String,
+    connection_id: String,
+    connection_name: String,
+    database: Option<String>,
+    /// Unix ms; kept for diagnostics.
+    #[allow(dead_code)]
+    at: u64,
+    sets: Vec<SetOut>,
+}
+
+static CACHE: LazyLock<Mutex<VecDeque<Arc<CachedResult>>>> = LazyLock::new(Default::default);
+
+/// Push `entry`, evicting the oldest beyond `CACHE_SIZE`.
+fn cache_push(cache: &mut VecDeque<Arc<CachedResult>>, entry: Arc<CachedResult>) {
+    cache.push_back(entry);
+    while cache.len() > CACHE_SIZE {
+        cache.pop_front();
+    }
+}
+
+fn no_cached_msg(id: &str) -> String {
+    format!("No cached query result '{id}' (only the last {CACHE_SIZE} run_query results are kept). Run the query again.")
+}
+
+/// Access re-check for `get_query_rows`: the connection must still exist and
+/// still allow MCP queries. `Err` is the same message `run_query` gives.
+fn recheck(spec: Option<&ConnectionSpec>, cached_name: &str) -> Result<(), String> {
+    match spec {
+        None => Err(not_found_msg(cached_name)),
+        Some(s) if access(&s.mcp, s.read_only) == Access::Denied => Err(denied_msg(&s.name)),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Collects every streamed row as plain JSON, counting them per set.
 struct CollectSink {
-    cap: usize,
     sets: Vec<SetOut>,
 }
 
 impl CollectSink {
-    fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            sets: Vec::new(),
-        }
+    fn new() -> Self {
+        Self { sets: Vec::new() }
     }
 
     fn set(&mut self, set_index: usize) -> &mut SetOut {
@@ -162,15 +254,11 @@ impl RowSink for CollectSink {
     }
 
     async fn on_rows(&mut self, set_index: usize, rows: Vec<Vec<CellValue>>) -> Flow {
-        let cap = self.cap;
         let set = self.set(set_index);
         for row in rows {
             set.total_rows += 1;
-            if set.rows.len() < cap {
-                set.rows.push(row.iter().map(cell_to_json).collect());
-            }
+            set.rows.push(row.iter().map(cell_to_json).collect());
         }
-        set.truncated = set.total_rows > set.rows.len() as u64;
         Flow::Continue
     }
 
@@ -274,8 +362,7 @@ async fn execute(
                 Err(e) => return Err(switch_err(e)),
             }
         }
-        // The default options bound how much the driver streams (as `query_run`);
-        // the sink then keeps only `max_rows` per set.
+        // The default options bound how much the driver streams (as `query_run`).
         let outcome = conn
             .execute(sql, &ExecOptions::default(), sink, &cancel)
             .await
@@ -325,7 +412,7 @@ impl SeleneMcp {
 
     /// Run a SQL batch on a connection that allows MCP queries.
     #[tool(
-        description = "Run a SQL batch on a Selene connection (id or exact name), optionally in `database`. Read-only unless the user allowed writes on that connection. Returns result sets as JSON, rows capped per set (see totalRows/truncated)."
+        description = "Run a SQL batch on a Selene connection (id or exact name), optionally in `database`. Read-only unless the user allowed writes on that connection. Returns result sets as JSON: the first page of rows per set (`limit`, default the configured max; see totalRows/hasMore/nextOffset) plus a `resultId` for `get_query_rows`. `all: true` returns every row and can be a very large payload."
     )]
     async fn run_query(
         &self,
@@ -371,7 +458,7 @@ impl SeleneMcp {
                 .expect("mcp config lock");
             (cfg.max_rows as usize, cfg.query_timeout_secs)
         };
-        let mut sink = CollectSink::new(max_rows);
+        let mut sink = CollectSink::new();
         let result = execute(
             &state,
             spec,
@@ -402,17 +489,100 @@ impl SeleneMcp {
         tracing::info!(connection = %spec.id, status, rows, elapsed_ms, "MCP query ran");
         self.emit(&spec.name, status, rows, started, error.as_deref());
 
+        let limit = args.limit.unwrap_or(max_rows);
+        let sets_json: Vec<Value> = sink
+            .sets
+            .iter()
+            .map(|s| page_json(s, 0, limit, args.all))
+            .collect();
+        // A failed run without sets has nothing to page.
+        let result_id = (!sink.sets.is_empty()).then(|| {
+            let id = uuid::Uuid::new_v4().to_string();
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let entry = Arc::new(CachedResult {
+                id: id.clone(),
+                connection_id: spec.id.clone(),
+                connection_name: spec.name.clone(),
+                database: database.clone(),
+                at,
+                sets: std::mem::take(&mut sink.sets),
+            });
+            cache_push(&mut CACHE.lock().expect("mcp cache lock"), entry);
+            id
+        });
         let body = json!({
             "connection": spec.name,
             "database": database,
             "status": status,
             "error": error,
             "elapsedMs": elapsed_ms,
-            "resultSets": sink.sets,
+            "resultId": result_id,
+            "resultSets": sets_json,
         });
         let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
         result.is_error = Some(error.is_some());
         result
+    }
+
+    /// Page through a cached `run_query` result without re-running it.
+    #[tool(
+        description = "Get more rows of a `run_query` result by its `resultId`, without re-running the query. Pass `offset`/`limit` (default: configured max rows) or `all: true` for every row from offset (can be a very large payload), and optionally `setIndex`. Only the last 10 results are kept."
+    )]
+    async fn get_query_rows(
+        &self,
+        Parameters(args): Parameters<GetQueryRowsArgs>,
+    ) -> Result<CallToolResult, String> {
+        let cached = CACHE
+            .lock()
+            .expect("mcp cache lock")
+            .iter()
+            .find(|c| c.id == args.result_id)
+            .cloned()
+            .ok_or_else(|| no_cached_msg(&args.result_id))?;
+        let state = self.app.state::<AppState>();
+        let specs = state.store.list().map_err(core_msg)?;
+        recheck(
+            specs.iter().find(|s| s.id == cached.connection_id),
+            &cached.connection_name,
+        )?;
+        let limit = args.limit.unwrap_or_else(|| {
+            self.app
+                .state::<McpState>()
+                .config
+                .lock()
+                .expect("mcp config lock")
+                .max_rows as usize
+        });
+        let offset = args.offset.unwrap_or(0);
+        let sets: Vec<&SetOut> = match args.set_index {
+            None => cached.sets.iter().collect(),
+            Some(i) => vec![cached
+                .sets
+                .iter()
+                .find(|s| s.set_index == i)
+                .ok_or_else(|| {
+                    let valid: Vec<String> = cached
+                        .sets
+                        .iter()
+                        .map(|s| s.set_index.to_string())
+                        .collect();
+                    format!(
+                        "No result set {i} in this result. Valid setIndex: {}.",
+                        valid.join(", ")
+                    )
+                })?],
+        };
+        let body = json!({
+            "connection": cached.connection_name,
+            "database": cached.database,
+            "resultId": cached.id,
+            "resultSets": sets.iter().map(|s| page_json(s, offset, limit, args.all)).collect::<Vec<_>>(),
+        });
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            body.to_string(),
+        )]))
     }
 }
 
@@ -504,7 +674,7 @@ mod tests {
 
     #[test]
     fn dml_only_batch_reports_affected() {
-        let mut sink = CollectSink::new(10);
+        let mut sink = CollectSink::new();
         tauri::async_runtime::block_on(async {
             sink.on_set_end(0, Some(3)).await;
             sink.on_set_end(0, None).await;
@@ -540,20 +710,75 @@ mod tests {
     }
 
     #[test]
-    fn collector_caps_rows_but_counts_all() {
-        let mut sink = CollectSink::new(2);
+    fn collector_keeps_and_counts_all_rows() {
+        let mut sink = CollectSink::new();
         let row = |n| vec![CellValue::I64(n)];
         tauri::async_runtime::block_on(async {
             sink.on_rows(0, vec![row(1), row(2)]).await;
             sink.on_rows(0, vec![row(3)]).await;
-            sink.on_set_end(0, None).await;
             sink.on_rows(1, vec![row(4)]).await;
         });
-        assert_eq!(sink.sets[0].rows, vec![vec![json!(1)], vec![json!(2)]]);
+        assert_eq!(sink.sets[0].rows.len(), 3);
         assert_eq!(sink.sets[0].total_rows, 3);
-        assert!(sink.sets[0].truncated);
-        assert_eq!(sink.sets[1].total_rows, 1);
-        assert!(!sink.sets[1].truncated);
         assert_eq!(sink.total_rows(), 4);
+    }
+
+    #[test]
+    fn paging_metadata() {
+        assert_eq!(page_bounds(5, 0, 2, false), (0, 2, Some(2)));
+        assert_eq!(page_bounds(5, 4, 2, false), (4, 5, None));
+        assert_eq!(page_bounds(5, 2, 2, true), (2, 5, None));
+        assert_eq!(page_bounds(5, 5, 2, false), (5, 5, None));
+        assert_eq!(page_bounds(5, 9, 2, false), (5, 5, None));
+        assert_eq!(page_bounds(5, 1, usize::MAX, false), (1, 5, None));
+        let set = SetOut {
+            rows: vec![vec![json!(1)], vec![json!(2)], vec![json!(3)]],
+            total_rows: 3,
+            ..SetOut::default()
+        };
+        let p = page_json(&set, 1, 1, false);
+        assert_eq!(p["rows"], json!([[2]]));
+        assert_eq!(p["hasMore"], json!(true));
+        assert_eq!(p["nextOffset"], json!(2));
+        let p = page_json(&set, 7, 1, false);
+        assert_eq!(p["rows"], json!([]));
+        assert_eq!(p["hasMore"], json!(false));
+        assert!(p["nextOffset"].is_null());
+    }
+
+    #[test]
+    fn cache_evicts_oldest_at_eleven() {
+        let mut cache = VecDeque::new();
+        for n in 0..11 {
+            cache_push(
+                &mut cache,
+                Arc::new(CachedResult {
+                    id: n.to_string(),
+                    connection_id: "c".into(),
+                    connection_name: "C".into(),
+                    database: None,
+                    at: 0,
+                    sets: vec![],
+                }),
+            );
+        }
+        assert_eq!(cache.len(), 10);
+        assert_eq!(cache.front().unwrap().id, "1");
+        assert!(no_cached_msg("x").starts_with("No cached query result 'x' (only the last 10"));
+    }
+
+    #[test]
+    fn recheck_requires_connection_and_run_queries() {
+        let spec = |run| {
+            let mut s: ConnectionSpec = serde_json::from_str(
+                r#"{"id":"c","name":"Prod","driver":"mssql","host":"h","auth":{"method":"none"}}"#,
+            )
+            .unwrap();
+            s.mcp = flags(run, false);
+            s
+        };
+        assert!(recheck(Some(&spec(true)), "Prod").is_ok());
+        assert_eq!(recheck(Some(&spec(false)), "Prod"), Err(denied_msg("Prod")));
+        assert_eq!(recheck(None, "Prod"), Err(not_found_msg("Prod")));
     }
 }
