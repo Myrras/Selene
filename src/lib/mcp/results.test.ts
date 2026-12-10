@@ -4,10 +4,15 @@ import type { EditorTab, ResultState } from "../../state/editorStore";
 import { mcpResultsSync } from "../../ipc/mcp";
 import { useEditorStore } from "../../state/editorStore";
 import { useSettingsStore } from "../../state/settingsStore";
-import { buildMcpTabs, startResultsSync } from "./results";
+import { answerRowsRequest, buildMcpTabs, startResultsSync } from "./results";
 
 vi.mock("../../ipc/mcp", () => ({
   mcpResultsSync: vi.fn(() => Promise.resolve()),
+  mcpRowsResponse: vi.fn(() => Promise.resolve()),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 const tab = (id: string, kind: EditorTab["kind"]) =>
@@ -98,5 +103,50 @@ describe("startResultsSync", () => {
     expect(mcpResultsSync).toHaveBeenCalledTimes(2);
     expect(vi.mocked(mcpResultsSync).mock.calls[1][0]).toEqual([]);
     stop();
+  });
+});
+
+describe("answerRowsRequest", () => {
+  const results = {
+    t1: {
+      resultSets: [
+        {
+          setIndex: 0,
+          columns: [],
+          rows: [[0], [1], [2], [3]],
+          affected: null,
+        },
+      ],
+    } as unknown as ResultState,
+  };
+  const req = (
+    tabId: string,
+    setIndex: number,
+    offset: number,
+    limit: number | null,
+  ) => ({
+    requestId: "r",
+    tabId,
+    setIndex,
+    offset,
+    limit,
+  });
+
+  it("slices the window, or everything from offset when limit is null", () => {
+    expect(answerRowsRequest({ results }, req("t1", 0, 1, 2))).toEqual({
+      rows: [[1], [2]],
+    });
+    expect(answerRowsRequest({ results }, req("t1", 0, 2, null))).toEqual({
+      rows: [[2], [3]],
+    });
+  });
+
+  it("reports a missing tab or set", () => {
+    const tab = answerRowsRequest({ results }, req("gone", 0, 0, 1));
+    expect(tab.rows).toBeNull();
+    expect(tab.error).toMatch(/no longer open/);
+    const set = answerRowsRequest({ results }, req("t1", 3, 0, 1));
+    expect(set.rows).toBeNull();
+    expect(set.error).toMatch(/Result set 3/);
   });
 });

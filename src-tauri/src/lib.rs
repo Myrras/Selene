@@ -273,6 +273,7 @@ pub fn run() {
             mcp::mcp_token_regenerate,
             mcp::claude::mcp_install_claude,
             mcp::mcp_results_sync,
+            mcp::results::mcp_rows_response,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
