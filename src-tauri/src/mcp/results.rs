@@ -62,6 +62,12 @@ fn select_tab<'a>(
             t.title
         ));
     }
+    if t.connection_id.is_none() {
+        return Err(format!(
+            "Tab '{}' is not connected to a connection.",
+            t.title
+        ));
+    }
     let spec =
         spec_of(specs, t).ok_or("The connection this tab ran on no longer exists.".to_string())?;
     if !spec.mcp.read_results {
@@ -84,13 +90,18 @@ fn list_decision(tabs: &[McpTab], specs: &[ConnectionSpec]) -> Result<Value, Str
         return Err("No connection allows MCP to read results. In Selene, edit a connection and enable 'Let MCP read results' under MCP access.".into());
     }
     let mut visible = Vec::new();
-    let mut hidden = 0usize;
+    let mut blocked_tabs = 0usize;
+    let mut unconnected = 0usize;
     let mut blocked: Vec<&str> = Vec::new();
     for t in tabs {
+        if t.connection_id.is_none() {
+            unconnected += 1;
+            continue;
+        }
         match spec_of(specs, t) {
             Some(s) if s.mcp.read_results => visible.push((t, s.name.clone())),
             Some(s) => {
-                hidden += 1;
+                blocked_tabs += 1;
                 if !blocked.contains(&s.name.as_str()) {
                     blocked.push(&s.name);
                 }
@@ -104,23 +115,38 @@ fn list_decision(tabs: &[McpTab], specs: &[ConnectionSpec]) -> Result<Value, Str
             allowed.join(", ")
         ));
     }
-    let tabs_json = list_json(&visible);
-    if hidden == 0 {
-        return Ok(tabs_json);
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let mut notes = Vec::new();
+    if blocked_tabs > 0 {
+        let names = blocked
+            .iter()
+            .map(|n| format!("'{n}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (noun, verb) = if blocked.len() == 1 {
+            ("connection", "does")
+        } else {
+            ("connections", "do")
+        };
+        notes.push(format!(
+            "{blocked_tabs} tab{} hidden: {noun} {names} {verb} not allow MCP to read results",
+            plural(blocked_tabs)
+        ));
     }
-    let names = blocked
-        .iter()
-        .map(|n| format!("'{n}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Ok(json!({
-        "tabs": tabs_json,
-        "hiddenTabs": hidden,
-        "note": format!(
-            "{hidden} tab{} hidden: connection {names} does not allow MCP to read results",
-            if hidden == 1 { "" } else { "s" }
-        ),
-    }))
+    if unconnected > 0 {
+        notes.push(format!(
+            "{unconnected} tab{} without a connection",
+            plural(unconnected)
+        ));
+    }
+    let mut out = json!({
+        "tabs": list_json(&visible),
+        "hiddenTabs": blocked_tabs + unconnected,
+    });
+    if !notes.is_empty() {
+        out["note"] = json!(notes.join("; "));
+    }
+    Ok(out)
 }
 
 fn tab_info(t: &McpTab, connection: &str) -> serde_json::Map<String, Value> {
@@ -294,7 +320,9 @@ mod tests {
         let e = list_decision(&[tab("b", Some("off"))], &specs()).unwrap_err();
         assert!(e.contains("(allowed: on-name)"), "{e}");
         let v = list_decision(&[tab("a", Some("on"))], &specs()).unwrap();
-        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v["tabs"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hiddenTabs"], 0);
+        assert!(v.get("note").is_none());
         let tabs = [
             tab("a", Some("on")),
             tab("b", Some("off")),
@@ -307,6 +335,20 @@ mod tests {
             "2 tabs hidden: connection 'off-name' does not allow MCP to read results"
         );
         assert_eq!(v["tabs"].as_array().unwrap().len(), 1);
+        let mut specs = specs();
+        specs.push(spec("off2", false));
+        let tabs = [
+            tab("a", Some("on")),
+            tab("b", Some("off")),
+            tab("c", Some("off2")),
+            tab("d", None),
+        ];
+        let v = list_decision(&tabs, &specs).unwrap();
+        assert_eq!(v["hiddenTabs"], 3);
+        assert_eq!(
+            v["note"],
+            "2 tabs hidden: connections 'off-name', 'off2-name' do not allow MCP to read results; 1 tab without a connection"
+        );
     }
 
     #[test]
@@ -317,6 +359,7 @@ mod tests {
             tab("a", Some("on")),
             tab("b", Some("off")),
             tab("c", Some("gone")),
+            tab("n", None),
             idle,
         ];
         let err = |id| select_tab(&tabs, id, &specs()).unwrap_err();
@@ -329,6 +372,7 @@ mod tests {
             "Tab 'i' has no results yet; run its query in Selene first."
         );
         assert_eq!(err("c"), "The connection this tab ran on no longer exists.");
+        assert_eq!(err("n"), "Tab 'n' is not connected to a connection.");
         assert!(err("b").starts_with("Connection 'off-name' does not allow MCP"));
         assert_eq!(select_tab(&tabs, "a", &specs()).unwrap().1, "on-name");
     }
