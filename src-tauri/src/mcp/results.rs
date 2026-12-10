@@ -1,6 +1,12 @@
 //! MCP tools over the result snapshots the frontend pushes via
 //! `mcp_results_sync`. Only tabs on connections with `mcp.read_results` are
 //! readable, re-checked on every call. Failures are tool errors that say why.
+//! Rows past the snapshot are fetched from the frontend on demand
+//! (`mcp:rows-request` → `mcp_rows_response`).
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router};
@@ -8,8 +14,10 @@ use selene_core::export::cell_to_json;
 use selene_core::{CellValue, Column, ConnectionSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+use tokio::sync::oneshot;
 
+use crate::error::IpcError;
 use crate::state::AppState;
 
 use super::SeleneMcp;
@@ -180,34 +188,39 @@ fn list_json(tabs: &[(&McpTab, String)]) -> Value {
     )
 }
 
-/// Rows of a set as plain JSON, capped at `max` (the first rows).
-fn capped_rows(rows: &[Vec<CellValue>], max: usize) -> Vec<Vec<Value>> {
-    rows.iter()
-        .take(max)
-        .map(|r| r.iter().map(cell_to_json).collect())
-        .collect()
+/// `(offset, limit)` of the requested window; a `None` limit means every row from `offset`.
+fn window(args: &GetResultArgs, max: usize) -> (usize, Option<usize>) {
+    let offset = args.offset.unwrap_or(0) as usize;
+    if args.all.unwrap_or(false) {
+        return (offset, None);
+    }
+    (offset, Some(args.limit.map_or(max, |l| l as usize).max(1)))
 }
 
-fn result_json(
-    t: &McpTab,
-    connection: &str,
-    set_index: Option<u32>,
-    max: usize,
-) -> Result<Value, String> {
-    let sets: Vec<Value> = t
+/// The snapshot can serve the window: it holds the whole set or every requested row.
+fn from_snapshot(s: &McpResultSet, offset: usize, limit: Option<usize>) -> bool {
+    s.rows.len() as u64 >= s.total_rows || limit.is_some_and(|l| offset + l <= s.rows.len())
+}
+
+fn slice(rows: &[Vec<CellValue>], offset: usize, limit: Option<usize>) -> &[Vec<CellValue>] {
+    let start = offset.min(rows.len());
+    let end = limit.map_or(rows.len(), |l| (start + l).min(rows.len()));
+    &rows[start..end]
+}
+
+/// `(hasMore, nextOffset)`. An empty page never has more, so paging always ends.
+fn page_meta(offset: usize, returned: usize, total: u64) -> (bool, Option<usize>) {
+    let next = offset + returned;
+    let more = returned > 0 && (next as u64) < total;
+    (more, more.then_some(next))
+}
+
+/// The sets `get_result` returns: all, or the one asked for.
+fn pick_sets(t: &McpTab, set_index: Option<u32>) -> Result<Vec<&McpResultSet>, String> {
+    let sets: Vec<&McpResultSet> = t
         .result_sets
         .iter()
         .filter(|s| set_index.is_none_or(|i| i == s.set_index))
-        .map(|s| {
-            let cols: Vec<Value> = s
-                .columns
-                .iter()
-                .map(|c| json!({"name": c.name, "type": c.db_type}))
-                .collect();
-            let rows = capped_rows(&s.rows, max);
-            json!({"setIndex": s.set_index, "columns": cols, "totalRows": s.total_rows,
-                   "affected": s.affected, "returnedRows": rows.len(), "rows": rows})
-        })
         .collect();
     if set_index.is_some() && sets.is_empty() {
         let n = t.result_sets.len();
@@ -218,12 +231,77 @@ fn result_json(
             n.saturating_sub(1)
         ));
     }
+    Ok(sets)
+}
+
+/// One set's page: columns, plain-JSON rows and paging metadata.
+fn set_json(s: &McpResultSet, offset: usize, rows: &[Vec<CellValue>]) -> Value {
+    let cols: Vec<Value> = s
+        .columns
+        .iter()
+        .map(|c| json!({"name": c.name, "type": c.db_type}))
+        .collect();
+    let rows: Vec<Vec<Value>> = rows
+        .iter()
+        .map(|r| r.iter().map(cell_to_json).collect())
+        .collect();
+    let (has_more, next_offset) = page_meta(offset, rows.len(), s.total_rows);
+    json!({"setIndex": s.set_index, "columns": cols, "totalRows": s.total_rows,
+           "affected": s.affected, "offset": offset, "returnedRows": rows.len(),
+           "hasMore": has_more, "nextOffset": next_offset, "rows": rows})
+}
+
+fn result_json(t: &McpTab, connection: &str, sets: Vec<Value>) -> Value {
     let mut m = tab_info(t, connection);
     m.insert("sql".into(), json!(t.sql));
+    // The UI only holds what the grid fetched, so a page can still be cut short.
     m.insert("truncated".into(), json!(t.truncated));
     m.insert("rolledBack".into(), json!(t.rolled_back));
     m.insert("sets".into(), Value::Array(sets));
-    Ok(Value::Object(m))
+    Value::Object(m)
+}
+
+type RowsReply = Result<Vec<Vec<CellValue>>, String>;
+
+/// Row requests waiting for the frontend's `mcp_rows_response`, by request id.
+static PENDING: LazyLock<Mutex<HashMap<String, oneshot::Sender<RowsReply>>>> =
+    LazyLock::new(Default::default);
+
+fn pending() -> std::sync::MutexGuard<'static, HashMap<String, oneshot::Sender<RowsReply>>> {
+    PENDING.lock().expect("mcp pending rows lock")
+}
+
+/// Removes the pending entry however the wait ends (answer, timeout, cancelled call).
+struct PendingGuard(String);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        pending().remove(&self.0);
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RowsRequest<'a> {
+    request_id: &'a str,
+    tab_id: &'a str,
+    set_index: u32,
+    offset: usize,
+    limit: Option<usize>,
+}
+
+/// The frontend's answer to an `mcp:rows-request`: the rows, or why it has none.
+#[tauri::command]
+pub async fn mcp_rows_response(
+    request_id: String,
+    rows: Option<Vec<Vec<CellValue>>>,
+    error: Option<String>,
+) -> Result<(), IpcError> {
+    if let Some(tx) = pending().remove(&request_id) {
+        let _ =
+            tx.send(rows.ok_or_else(|| error.unwrap_or_else(|| "Selene returned no rows.".into())));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -234,6 +312,12 @@ pub struct GetResultArgs {
     pub tab_id: String,
     /// Result set to return; all sets when omitted.
     pub set_index: Option<u32>,
+    /// First row to return (default 0).
+    pub offset: Option<u64>,
+    /// Rows to return per set (default: the configured max rows).
+    pub limit: Option<u64>,
+    /// Return every row from `offset`, ignoring `limit`. Can be a very large payload.
+    pub all: Option<bool>,
 }
 
 impl SeleneMcp {
@@ -243,6 +327,34 @@ impl SeleneMcp {
             .store
             .list()
             .unwrap_or_default()
+    }
+
+    /// Ask the frontend for a window of a tab's current rows (`mcp:rows-request`).
+    async fn fetch_rows(
+        &self,
+        tab_id: &str,
+        set_index: u32,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> RowsReply {
+        let request_id = uuid::Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        pending().insert(request_id.clone(), tx);
+        let _guard = PendingGuard(request_id.clone());
+        let req = RowsRequest {
+            request_id: &request_id,
+            tab_id,
+            set_index,
+            offset,
+            limit,
+        };
+        self.app
+            .emit("mcp:rows-request", req)
+            .map_err(|_| "Could not ask Selene for the rows.".to_string())?;
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(reply)) => reply,
+            _ => Err("Selene did not answer the row request.".into()),
+        }
     }
 }
 
@@ -258,17 +370,34 @@ impl SeleneMcp {
     }
 
     #[tool(
-        description = "Read the SQL, status and rows (capped) of a tab's last run. Optionally pick one result set."
+        description = "Read the SQL, status and rows of a tab's last run. Optionally pick one result set. Rows are paged: `offset` (default 0) and `limit` (default: the configured max rows); each set reports `totalRows`, `hasMore` and `nextOffset`. `all: true` returns every row from `offset` and can be a very large payload."
     )]
     async fn get_result(
         &self,
         Parameters(args): Parameters<GetResultArgs>,
     ) -> Result<String, String> {
-        let mcp = self.app.state::<super::McpState>();
-        let max = mcp.config.lock().expect("mcp config lock").max_rows as usize;
-        let tabs = mcp.results.read().expect("mcp results lock");
-        let (t, conn) = select_tab(&tabs, &args.tab_id, &self.specs())?;
-        result_json(t, &conn, args.set_index, max).map(|v| v.to_string())
+        let (t, conn, max) = {
+            let mcp = self.app.state::<super::McpState>();
+            let max = mcp.config.lock().expect("mcp config lock").max_rows as usize;
+            let tabs = mcp.results.read().expect("mcp results lock");
+            let (t, conn) = select_tab(&tabs, &args.tab_id, &self.specs())?;
+            (t.clone(), conn, max)
+        };
+        let (offset, limit) = window(&args, max);
+        let mut sets = Vec::new();
+        for s in pick_sets(&t, args.set_index)? {
+            let fetched;
+            let rows = if from_snapshot(s, offset, limit) {
+                slice(&s.rows, offset, limit)
+            } else {
+                fetched = self
+                    .fetch_rows(&t.tab_id, s.set_index, offset, limit)
+                    .await?;
+                &fetched
+            };
+            sets.push(set_json(s, offset, rows));
+        }
+        Ok(result_json(&t, &conn, sets).to_string())
     }
 }
 
@@ -377,14 +506,67 @@ mod tests {
         assert_eq!(select_tab(&tabs, "a", &specs()).unwrap().1, "on-name");
     }
 
+    fn args(offset: Option<u64>, limit: Option<u64>, all: Option<bool>) -> GetResultArgs {
+        GetResultArgs {
+            tab_id: "a".into(),
+            set_index: None,
+            offset,
+            limit,
+            all,
+        }
+    }
+
     #[test]
-    fn rows_are_capped_and_plain() {
-        let t = tab("a", Some("on"));
-        let v = result_json(&t, "x", None, 2).unwrap();
-        assert_eq!(v["sets"][0]["rows"], json!([[0], [1]]));
-        assert_eq!(v["sets"][0]["totalRows"], 5);
+    fn window_defaults_and_all() {
+        assert_eq!(window(&args(None, None, None), 200), (0, Some(200)));
+        assert_eq!(window(&args(Some(5), Some(10), None), 200), (5, Some(10)));
+        assert_eq!(window(&args(Some(5), Some(10), Some(true)), 200), (5, None));
+        assert_eq!(window(&args(None, Some(0), None), 200), (0, Some(1)));
+    }
+
+    #[test]
+    fn snapshot_or_fetch() {
+        // Snapshot holds 5 of 5 rows: complete, every window fits.
+        let mut s = tab("a", Some("on")).result_sets.remove(0);
+        assert!(from_snapshot(&s, 3, None));
+        assert!(from_snapshot(&s, 100, Some(10)));
+        // Snapshot holds 5 of 50 rows.
+        s.total_rows = 50;
+        assert!(from_snapshot(&s, 0, Some(5)));
+        assert!(from_snapshot(&s, 2, Some(3)));
+        assert!(!from_snapshot(&s, 0, Some(6)));
+        assert!(!from_snapshot(&s, 5, Some(1)));
+        assert!(!from_snapshot(&s, 0, None));
+    }
+
+    #[test]
+    fn paging_metadata() {
+        assert_eq!(page_meta(0, 2, 5), (true, Some(2)));
+        assert_eq!(page_meta(3, 2, 5), (false, None));
+        assert_eq!(page_meta(0, 5, 5), (false, None));
+        assert_eq!(page_meta(9, 0, 5), (false, None));
+        let s = &tab("a", Some("on")).result_sets[0];
+        let v = set_json(s, 1, slice(&s.rows, 1, Some(2)));
+        assert_eq!(v["rows"], json!([[1], [2]]));
         assert_eq!(
-            result_json(&t, "x", Some(9), 2).unwrap_err(),
+            (&v["offset"], &v["hasMore"], &v["nextOffset"]),
+            (&json!(1), &json!(true), &json!(3))
+        );
+        let v = set_json(s, 2, slice(&s.rows, 2, None));
+        assert_eq!(v["rows"], json!([[2], [3], [4]]));
+        assert_eq!(
+            (&v["hasMore"], &v["nextOffset"]),
+            (&json!(false), &Value::Null)
+        );
+        assert_eq!(slice(&s.rows, 9, Some(2)).len(), 0);
+    }
+
+    #[test]
+    fn missing_set_errors() {
+        let t = tab("a", Some("on"));
+        assert_eq!(pick_sets(&t, None).unwrap().len(), 1);
+        assert_eq!(
+            pick_sets(&t, Some(9)).unwrap_err(),
             "Result set 9 does not exist; tab 'a' has 1 set(s) (0..0)."
         );
     }
@@ -393,7 +575,7 @@ mod tests {
     fn running_is_not_an_error() {
         let mut t = tab("a", Some("on"));
         t.status = "running".into();
-        let v = result_json(&t, "x", None, 2).unwrap();
+        let v = result_json(&t, "x", vec![]);
         assert_eq!(v["status"], "running");
     }
 }

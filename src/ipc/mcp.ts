@@ -58,6 +58,24 @@ export function mcpResultsSync(tabs: McpTab[]): Promise<void> {
   return invoke("mcp_results_sync", { tabs });
 }
 
+/** Payload of `mcp:rows-request` (src-tauri/src/mcp/results.rs); `limit: null` = all rows from `offset`. */
+export interface McpRowsRequest {
+  requestId: string;
+  tabId: string;
+  setIndex: number;
+  offset: number;
+  limit: number | null;
+}
+
+/** Answers an `mcp:rows-request` with the rows, or `null` and an error. */
+export function mcpRowsResponse(
+  requestId: string,
+  rows: CellValue[][] | null,
+  error?: string,
+): Promise<void> {
+  return invoke("mcp_rows_response", { requestId, rows, error });
+}
+
 /** Runs `claude mcp add` for Selene's server; resolves to a short success message. */
 export function mcpInstallClaude(): Promise<string> {
   return invoke("mcp_install_claude");
