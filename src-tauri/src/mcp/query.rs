@@ -28,9 +28,23 @@ use super::{McpState, SeleneMcp};
 use crate::error::IpcError;
 use crate::state::AppState;
 
-/// One message for "unknown" and "disabled", so an agent cannot probe which
-/// connections exist.
-const NOT_FOUND: &str = "connection not found or MCP queries disabled";
+const NO_ACCESS_AT_ALL: &str = "No connection gives MCP access. In Selene, edit a connection and enable 'Let MCP read results' and/or 'Let MCP run queries' under MCP access.";
+
+fn not_found_msg(x: &str) -> String {
+    format!("No connection named or with id '{x}'. Call list_connections for the ones MCP may use.")
+}
+
+fn denied_msg(name: &str) -> String {
+    format!("Connection '{name}' does not allow MCP to run queries. Enable 'Let MCP run queries' in its connection dialog.")
+}
+
+fn reasons_text(reasons: &[String], fallback: &str) -> String {
+    if reasons.is_empty() {
+        fallback.to_string()
+    } else {
+        reasons.join("; ")
+    }
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -65,17 +79,32 @@ fn access(mcp: &McpAccess, read_only: bool) -> Access {
 /// Run the SQL guard for `access`; `Err` carries the reason for the agent.
 /// Read-only refuses anything above `Info`; read-write allows `Confirm` (the
 /// user opted in to writes) and refuses only `Block`.
-fn check_guard(driver: DriverId, sql: &str, access: Access) -> Result<(), String> {
+fn check_guard(
+    driver: DriverId,
+    sql: &str,
+    access: Access,
+    name: &str,
+    spec_read_only: bool,
+) -> Result<(), String> {
     let verdict = classify_for(driver, sql, access != Access::ReadWrite);
     let refused = match access {
         Access::ReadWrite => verdict.level == GuardLevel::Block,
         _ => verdict.level != GuardLevel::Info,
     };
-    if refused {
-        Err(IpcError::blocked(&verdict.reasons).message)
-    } else {
-        Ok(())
+    if !refused {
+        return Ok(());
     }
+    let reason = reasons_text(&verdict.reasons, "statement is not a plain read");
+    Err(if access == Access::ReadWrite {
+        format!("Blocked by Selene's SQL guard: {reason}.")
+    } else {
+        let hint = if spec_read_only {
+            " The connection itself is read-only."
+        } else {
+            " Enable 'Allow write queries' in its connection dialog to permit this."
+        };
+        format!("Connection '{name}' only allows read queries for MCP: {reason}.{hint}")
+    })
 }
 
 /// One result set as returned to the agent.
@@ -146,7 +175,9 @@ impl RowSink for CollectSink {
     }
 
     async fn on_set_end(&mut self, set_index: usize, affected: Option<u64>) -> Flow {
-        self.set(set_index).affected = affected;
+        // A later `None` must not erase a count already reported for the set.
+        let set = self.set(set_index);
+        set.affected = affected.or(set.affected);
         Flow::Continue
     }
 }
@@ -212,10 +243,23 @@ async fn execute(
         let secret = state
             .cached_secret(&spec.id)
             .map_err(core_msg)?
-            .ok_or("no stored password — connect to it once in Selene first")?;
-        let driver = driver_for(spec.driver).map_err(core_msg)?;
-        let mut conn = driver.connect(spec, &secret).await.map_err(core_msg)?;
+            .ok_or_else(|| {
+                format!(
+                    "No password stored for connection '{}'. Connect to it once in Selene (and save the password) first.",
+                    spec.name
+                )
+            })?;
+        let connect_err = |e| format!("Could not connect to '{}': {}", spec.name, core_msg(e));
+        let driver = driver_for(spec.driver).map_err(connect_err)?;
+        let mut conn = driver.connect(spec, &secret).await.map_err(connect_err)?;
         if let Some(db) = database {
+            let switch_err = |e| {
+                format!(
+                    "Could not switch to database '{db}' on '{}': {}",
+                    spec.name,
+                    core_msg(e)
+                )
+            };
             match conn.use_database(db).await {
                 Ok(()) => {}
                 // No in-session switch (Postgres, SQLite): connect to it instead.
@@ -225,9 +269,9 @@ async fn execute(
                         database: Some(db.to_string()),
                         ..spec.clone()
                     };
-                    conn = driver.connect(&spec, &secret).await.map_err(core_msg)?;
+                    conn = driver.connect(&spec, &secret).await.map_err(switch_err)?;
                 }
-                Err(e) => return Err(core_msg(e)),
+                Err(e) => return Err(switch_err(e)),
             }
         }
         // The default options bound how much the driver streams (as `query_run`);
@@ -273,6 +317,9 @@ impl SeleneMcp {
                 })
             })
             .collect();
+        if out.is_empty() {
+            return tool_error(NO_ACCESS_AT_ALL);
+        }
         CallToolResult::success(vec![ContentBlock::text(Value::from(out).to_string())])
     }
 
@@ -295,14 +342,20 @@ impl SeleneMcp {
         let spec = specs
             .iter()
             .find(|s| s.id == args.connection)
-            .or_else(|| specs.iter().find(|s| s.name == args.connection))
-            .filter(|s| access(&s.mcp, s.read_only) != Access::Denied);
+            .or_else(|| specs.iter().find(|s| s.name == args.connection));
         let Some(spec) = spec else {
-            self.emit(&args.connection, "blocked", 0, started, Some(NOT_FOUND));
-            return tool_error(NOT_FOUND);
+            let msg = not_found_msg(&args.connection);
+            self.emit(&args.connection, "blocked", 0, started, Some(&msg));
+            return tool_error(msg);
         };
+        let level = access(&spec.mcp, spec.read_only);
+        if level == Access::Denied {
+            let msg = denied_msg(&spec.name);
+            self.emit(&spec.name, "blocked", 0, started, Some(&msg));
+            return tool_error(msg);
+        }
 
-        if let Err(reason) = check_guard(spec.driver, &args.sql, access(&spec.mcp, spec.read_only))
+        if let Err(reason) = check_guard(spec.driver, &args.sql, level, &spec.name, spec.read_only)
         {
             tracing::warn!(connection = %spec.id, "MCP query blocked by SQL guard");
             self.emit(&spec.name, "blocked", 0, started, Some(&reason));
@@ -410,10 +463,55 @@ mod tests {
         let update = "UPDATE dbo.Widgets SET qty = 1";
         let select = "SELECT 1";
         let d = DriverId::Mssql;
-        assert!(check_guard(d, update, Access::ReadOnly).is_err());
-        assert!(check_guard(d, update, Access::ReadWrite).is_ok());
-        assert!(check_guard(d, select, Access::ReadOnly).is_ok());
-        assert!(check_guard(d, select, Access::ReadWrite).is_ok());
+        let g = |sql, a, ro| check_guard(d, sql, a, "Prod", ro);
+        assert!(g(update, Access::ReadOnly, false).is_err());
+        assert!(g(update, Access::ReadWrite, false).is_ok());
+        assert!(g(select, Access::ReadOnly, false).is_ok());
+        assert!(g(select, Access::ReadWrite, false).is_ok());
+    }
+
+    #[test]
+    fn messages_explain_the_reason() {
+        let d = DriverId::Mssql;
+        let update = "UPDATE dbo.Widgets SET qty = 1";
+        let m = check_guard(d, update, Access::ReadOnly, "Prod", false).unwrap_err();
+        assert!(m.starts_with("Connection 'Prod' only allows read queries for MCP: "));
+        assert!(
+            m.ends_with("Enable 'Allow write queries' in its connection dialog to permit this.")
+        );
+        let m = check_guard(d, update, Access::ReadOnly, "Prod", true).unwrap_err();
+        assert!(m.ends_with(" The connection itself is read-only."));
+        let m = check_guard(
+            d,
+            "DROP TABLE dbo.Widgets",
+            Access::ReadWrite,
+            "Prod",
+            false,
+        );
+        if let Err(m) = m {
+            assert!(m.starts_with("Blocked by Selene's SQL guard: "));
+        }
+        assert_eq!(
+            not_found_msg("x"),
+            "No connection named or with id 'x'. Call list_connections for the ones MCP may use."
+        );
+        assert!(
+            denied_msg("Prod").starts_with("Connection 'Prod' does not allow MCP to run queries.")
+        );
+        assert_eq!(reasons_text(&[], "fb"), "fb");
+        assert_eq!(reasons_text(&["a".into(), "b".into()], "fb"), "a; b");
+    }
+
+    #[test]
+    fn dml_only_batch_reports_affected() {
+        let mut sink = CollectSink::new(10);
+        tauri::async_runtime::block_on(async {
+            sink.on_set_end(0, Some(3)).await;
+            sink.on_set_end(0, None).await;
+        });
+        assert_eq!(sink.sets.len(), 1);
+        assert_eq!(sink.sets[0].affected, Some(3));
+        assert!(sink.sets[0].columns.is_empty() && sink.sets[0].rows.is_empty());
     }
 
     #[tokio::test]
