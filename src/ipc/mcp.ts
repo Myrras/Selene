@@ -57,3 +57,8 @@ export interface McpTab {
 export function mcpResultsSync(tabs: McpTab[]): Promise<void> {
   return invoke("mcp_results_sync", { tabs });
 }
+
+/** Runs `claude mcp add` for Selene's server; resolves to a short success message. */
+export function mcpInstallClaude(): Promise<string> {
+  return invoke("mcp_install_claude");
+}

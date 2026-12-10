@@ -5,6 +5,7 @@
 //! only, never `0.0.0.0`). Every request needs `Authorization: Bearer <token>`;
 //! the token lives in the OS keychain and is never logged.
 
+pub mod claude;
 mod query;
 pub mod results;
 

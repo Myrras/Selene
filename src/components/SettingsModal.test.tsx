@@ -7,16 +7,20 @@ vi.mock("../ipc/mcp", () => ({
   mcpStatus: vi.fn(),
   mcpTokenGet: vi.fn().mockResolvedValue("tok123"),
   mcpTokenRegenerate: vi.fn().mockResolvedValue("tok456"),
+  mcpInstallClaude: vi.fn(),
 }));
 
+import { mcpInstallClaude } from "../ipc/mcp";
 import { useMcpStatus } from "../lib/mcp";
 import { useSettingsStore } from "../state/settingsStore";
+import { useToastStore } from "../state/toastStore";
 import { SettingsModal } from "./SettingsModal";
 
 beforeEach(() => {
   localStorage.clear();
   useSettingsStore.getState().resetSettings();
   useMcpStatus.setState({ status: null });
+  useToastStore.setState({ toasts: [] });
 });
 
 async function openMcp() {
@@ -91,5 +95,33 @@ describe("SettingsModal MCP tab", () => {
     await userEvent.tab();
     expect(input).toHaveValue(stored);
     expect(useSettingsStore.getState().mcp.maxRows).toBe(stored);
+  });
+
+  it("Add to Claude Code calls the wrapper and toasts success", async () => {
+    vi.mocked(mcpInstallClaude).mockResolvedValueOnce("ok");
+    await openMcp();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Add to Claude Code" }),
+    );
+    expect(mcpInstallClaude).toHaveBeenCalled();
+    expect(useToastStore.getState().toasts.map((t) => t.message)).toContain(
+      "Added to Claude Code (restart Claude Code sessions to load it)",
+    );
+  });
+
+  it("Add to Claude Code toasts the error", async () => {
+    vi.mocked(mcpInstallClaude).mockRejectedValueOnce({
+      kind: "mcp",
+      message: "Claude Code CLI not found; use Copy command instead",
+    });
+    await openMcp();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Add to Claude Code" }),
+    );
+    await waitFor(() =>
+      expect(useToastStore.getState().toasts.map((t) => t.detail)).toContain(
+        "Claude Code CLI not found; use Copy command instead",
+      ),
+    );
   });
 });

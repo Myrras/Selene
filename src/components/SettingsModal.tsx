@@ -23,7 +23,7 @@ import {
 } from "../ipc/commands";
 import { asIpcError } from "../ipc/types";
 import { toastError, toastSuccess } from "../state/toastStore";
-import { mcpTokenGet, mcpTokenRegenerate } from "../ipc/mcp";
+import { mcpInstallClaude, mcpTokenGet, mcpTokenRegenerate } from "../ipc/mcp";
 import { useMcpStatus } from "../lib/mcp";
 import { CheckIcon } from "./icons";
 import styles from "./SettingsModal.module.css";
@@ -232,6 +232,7 @@ function McpPanel() {
   const status = useMcpStatus((st) => st.status);
   const [token, setToken] = useState("");
   const [show, setShow] = useState(false);
+  const [installing, setInstalling] = useState(false);
 
   useEffect(() => {
     mcpTokenGet()
@@ -322,9 +323,30 @@ function McpPanel() {
           </button>
         </div>
       </div>
-      <button type="button" onClick={() => void copy(command, "Command")}>
-        Copy claude mcp add command
-      </button>
+      <div className={styles.inlineActions}>
+        <button
+          type="button"
+          disabled={installing}
+          onClick={() => {
+            setInstalling(true);
+            mcpInstallClaude()
+              .then(() =>
+                toastSuccess(
+                  "Added to Claude Code (restart Claude Code sessions to load it)",
+                ),
+              )
+              .catch((e) =>
+                toastError("Add to Claude Code failed", asIpcError(e).message),
+              )
+              .finally(() => setInstalling(false));
+          }}
+        >
+          {installing ? "Adding…" : "Add to Claude Code"}
+        </button>
+        <button type="button" onClick={() => void copy(command, "Command")}>
+          Copy claude mcp add command
+        </button>
+      </div>
     </section>
   );
 }

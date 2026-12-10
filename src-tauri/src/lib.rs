@@ -271,6 +271,7 @@ pub fn run() {
             mcp::mcp_status,
             mcp::mcp_token_get,
             mcp::mcp_token_regenerate,
+            mcp::claude::mcp_install_claude,
             mcp::mcp_results_sync,
         ])
         .run(tauri::generate_context!())

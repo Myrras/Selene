@@ -205,7 +205,7 @@ Selene/
 │  ├─ lib.rs                   # Tauri builder, plugins, AppState, command registration
 │  ├─ state.rs                 # AppState: ConnectionStore + secret cache + sessions + running queries + fs watcher
 │  ├─ error.rs                 # IpcError (serde) ← CoreError, sanitized
-│  ├─ mcp/                     # in-app MCP server (rmcp HTTP): mod, results, query
+│  ├─ mcp/                     # in-app MCP server (rmcp HTTP): mod, results, query, claude
 │  └─ commands/{connection,session,introspect,query,export,import,fs}.rs
 └─ src/                        # React + Vite frontend (presentation only)
    ├─ components/              # UI (SqlEditor, ResultsGrid, SchemaTree, FileTree, *Modal, …)
@@ -273,6 +273,7 @@ the snake_case Rust parameters.
 | `mcp_status`               | –                                                                                           | `McpStatus { running, port, error }`              |
 | `mcp_token_get`            | –                                                                                           | `string`                                          |
 | `mcp_token_regenerate`     | –                                                                                           | `string`                                          |
+| `mcp_install_claude`       | –                                                                                           | `string` (runs `claude mcp add`, user scope)      |
 | `mcp_results_sync`         | `{ tabs }`                                                                                  | –                                                 |
 
 **`query_run` streams over a `tauri::ipc::Channel<QueryEvent>`.** `QueryEvent` is
