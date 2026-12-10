@@ -421,7 +421,10 @@ fn parse_hex(s: &str) -> Option<Vec<u8>> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
-    if body.is_empty() || body.len() % 2 != 0 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if body.is_empty()
+        || !body.len().is_multiple_of(2)
+        || !body.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let mut out = Vec::with_capacity(body.len() / 2);

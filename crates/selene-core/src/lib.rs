@@ -26,7 +26,7 @@ pub use backup::{
     ServerDirEntry,
 };
 pub use capabilities::DriverCapabilities;
-pub use connection_spec::{AuthMethod, ConnectionSpec, DriverId, TlsConfig};
+pub use connection_spec::{AuthMethod, ConnectionSpec, DriverId, McpAccess, TlsConfig};
 pub use driver::{
     driver_for, CancelToken, Connection, DatabaseDriver, ExecOptions, ExecOutcome, Flow,
     ImportTarget, NewColumn, RowSink, RowSource, TestReport,

@@ -75,3 +75,7 @@
   color: var(--text-muted);
   font-size: var(--fs-xs);
 }
+
+.indent {
+  padding-left: var(--sp-4);
+}

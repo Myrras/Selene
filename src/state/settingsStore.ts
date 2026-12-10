@@ -119,6 +119,15 @@ export interface Settings {
      *  Prompts at most once per run. */
     pauseFailurePercent: number;
   };
+  /** In-app MCP server (pushed to the backend via `mcp_configure`). */
+  mcp: {
+    enabled: boolean;
+    port: number;
+    /** Max rows returned to an MCP client per query. */
+    maxRows: number;
+    /** Upper bound for one MCP query, in seconds. */
+    queryTimeoutSecs: number;
+  };
 }
 
 const DEFAULTS: Settings = {
@@ -179,6 +188,7 @@ const DEFAULTS: Settings = {
     maxParallelServers: 4,
     pauseFailurePercent: 10,
   },
+  mcp: { enabled: false, port: 47821, maxRows: 200, queryTimeoutSecs: 120 },
 };
 
 const STORAGE_KEY = "selene.settings";
@@ -258,6 +268,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
           import: merged.import,
           backup: merged.backup,
           multiTarget: merged.multiTarget,
+          mcp: merged.mcp,
         }),
       );
       if (section === "appearance") {
@@ -286,6 +297,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
           import: merged.import,
           backup: merged.backup,
           multiTarget: merged.multiTarget,
+          mcp: merged.mcp,
         }),
       );
       applyReduceMotion(merged.appearance.reduceMotion);

@@ -58,6 +58,7 @@ async fn start_sqlite() -> Fixture {
         auth: AuthMethod::None,
         tls: TlsConfig::default(),
         read_only: false,
+        mcp: Default::default(),
     };
 
     let driver = driver_for(DriverId::Sqlite).expect("sqlite driver compiled in");
@@ -83,6 +84,7 @@ fn spec_for(path: &str) -> ConnectionSpec {
         auth: AuthMethod::None,
         tls: TlsConfig::default(),
         read_only: false,
+        mcp: Default::default(),
     }
 }
 

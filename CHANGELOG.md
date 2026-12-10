@@ -10,6 +10,22 @@ when it merges.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP server.** Selene can run a built-in MCP server so a local AI agent can
+  read result tabs and run queries. Off by default; enable it in Settings → MCP
+  server, where you set the port, max rows and query timeout, view the bearer token, add it to
+  Claude Code in one click, or copy the `claude mcp add` command. MCP tools return clear errors when a connection doesn't grant access, a tab or connection is unknown, or the guard refuses a query. Paging (`offset`/`limit`) and an `all` option for result rows, for open tabs and for `run_query` results (via `get_query_rows`).
+- **Per-connection MCP access.** In the connection dialog, choose whether the
+  agent may read results of open tabs, run queries, and write queries. Write
+  queries are never allowed on read-only connections.
+- **Query toasts.** Every query an agent runs shows a toast.
+
+### Fixed
+
+- Read-only connections now also block writes hidden in a batch without
+  semicolons (e.g. `SELECT 1 DELETE FROM t`) or inside a CTE.
+
 ## [1.5.0] - 2026-11-13
 
 ### Added

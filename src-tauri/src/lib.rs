@@ -16,6 +16,7 @@
 
 mod commands;
 mod error;
+mod mcp;
 mod state;
 
 pub use error::IpcError;
@@ -197,6 +198,8 @@ pub fn run() {
             let app_state = AppState::new(config_dir)
                 .map_err(|e| format!("could not initialise app state: {e}"))?;
             app.manage(app_state);
+            // MCP server state; nothing listens until `mcp_configure` enables it.
+            app.manage(mcp::McpState::default());
 
             // Start the connection health-check heartbeat. It runs for the life
             // of the app, pinging live sessions and auto-closing any whose link
@@ -263,6 +266,14 @@ pub fn run() {
             commands::fs::canonicalize_path,
             commands::fs::fs_watch,
             commands::fs::fs_unwatch,
+            // MCP server
+            mcp::mcp_configure,
+            mcp::mcp_status,
+            mcp::mcp_token_get,
+            mcp::mcp_token_regenerate,
+            mcp::claude::mcp_install_claude,
+            mcp::mcp_results_sync,
+            mcp::results::mcp_rows_response,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

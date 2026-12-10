@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Modal } from "./Modal";
 import { useThemeStore, type ThemeMode } from "../state/themeStore";
 import {
@@ -23,6 +23,8 @@ import {
 } from "../ipc/commands";
 import { asIpcError } from "../ipc/types";
 import { toastError, toastSuccess } from "../state/toastStore";
+import { mcpInstallClaude, mcpTokenGet, mcpTokenRegenerate } from "../ipc/mcp";
+import { useMcpStatus } from "../lib/mcp";
 import { CheckIcon } from "./icons";
 import styles from "./SettingsModal.module.css";
 
@@ -33,12 +35,13 @@ interface SettingsModalProps {
   onConnectionsChanged?: () => void;
 }
 
-type Tab = "general" | "csv" | "multiTarget" | "backup";
+type Tab = "general" | "csv" | "multiTarget" | "mcp" | "backup";
 
 const TAB_LABELS: Record<Tab, string> = {
   general: "General",
   csv: "CSV",
   multiTarget: "Multi-target",
+  mcp: "MCP server",
   backup: "Backup & restore",
 };
 
@@ -183,6 +186,171 @@ function SettingTextarea({
   );
 }
 
+/** Number input that edits a local draft and commits (clamped) on blur or Enter; junk reverts. */
+function DraftNumberInput({
+  label,
+  min,
+  max,
+  stored,
+  onCommit,
+}: {
+  label: string;
+  min: number;
+  max: number;
+  stored: number;
+  onCommit: (n: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(stored));
+  useEffect(() => setDraft(String(stored)), [stored]);
+  const commit = () => {
+    const n = Math.round(Number(draft));
+    if (draft.trim() === "" || !Number.isFinite(n))
+      return setDraft(String(stored));
+    const c = Math.min(max, Math.max(min, n));
+    setDraft(String(c));
+    if (c !== stored) onCommit(c);
+  };
+  return (
+    <input
+      type="number"
+      aria-label={label}
+      min={min}
+      max={max}
+      className={styles.select}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === "Enter" && commit()}
+    />
+  );
+}
+
+/** MCP server settings: toggle, port, row cap, status, token and the `claude mcp add` command. */
+function McpPanel() {
+  const mcp = useSettingsStore((st) => st.mcp);
+  const setSection = useSettingsStore((st) => st.set);
+  const status = useMcpStatus((st) => st.status);
+  const [token, setToken] = useState("");
+  const [show, setShow] = useState(false);
+  const [installing, setInstalling] = useState(false);
+
+  useEffect(() => {
+    mcpTokenGet()
+      .then(setToken)
+      .catch(() => {});
+  }, []);
+
+  const command = `claude mcp add --transport http selene http://127.0.0.1:${mcp.port}/mcp --header "Authorization: Bearer ${token}"`;
+  const copy = (text: string, what: string) =>
+    navigator.clipboard
+      .writeText(text)
+      .then(() => toastSuccess(`${what} copied`))
+      .catch((e) => toastError("Copy failed", asIpcError(e).message));
+
+  return (
+    <section className={styles.section}>
+      <h3 className={styles.sectionLabel}>MCP server</h3>
+      <SettingToggle
+        label="Enable MCP server"
+        help="Lets MCP clients (e.g. Claude Code) query your connections. Access is set per connection in the connection dialog."
+        value={mcp.enabled}
+        onChange={(v) => setSection("mcp", { enabled: v })}
+      />
+      <div className={styles.row}>
+        <span className={styles.rowLabel}>Port</span>
+        <DraftNumberInput
+          label="Port"
+          min={1024}
+          max={65535}
+          stored={mcp.port}
+          onCommit={(n) => setSection("mcp", { port: n })}
+        />
+      </div>
+      <div className={styles.row}>
+        <span className={styles.rowLabel}>Max rows returned</span>
+        <DraftNumberInput
+          label="Max rows returned"
+          min={1}
+          max={10000}
+          stored={mcp.maxRows}
+          onCommit={(n) => setSection("mcp", { maxRows: n })}
+        />
+      </div>
+      <div className={styles.row}>
+        <span className={styles.rowLabel}>Query timeout (seconds)</span>
+        <DraftNumberInput
+          label="Query timeout (seconds)"
+          min={5}
+          max={3600}
+          stored={mcp.queryTimeoutSecs}
+          onCommit={(n) => setSection("mcp", { queryTimeoutSecs: n })}
+        />
+      </div>
+      <p className={styles.rowHelp} role="status">
+        {status?.error
+          ? `Error: ${status.error}`
+          : status?.running
+            ? `Running on port ${status.port}`
+            : "Not running"}
+      </p>
+      <div className={styles.fieldCol}>
+        <span className={styles.rowLabel}>Token</span>
+        <div className={styles.inlineActions}>
+          <input
+            readOnly
+            aria-label="Token"
+            className={styles.tokenInput}
+            type={show ? "text" : "password"}
+            value={token}
+          />
+          <button type="button" onClick={() => setShow(!show)}>
+            {show ? "Hide" : "Show"}
+          </button>
+          <button type="button" onClick={() => void copy(token, "Token")}>
+            Copy token
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              mcpTokenRegenerate()
+                .then(setToken)
+                .catch((e) =>
+                  toastError("Regenerate failed", asIpcError(e).message),
+                )
+            }
+          >
+            Regenerate
+          </button>
+        </div>
+      </div>
+      <div className={styles.inlineActions}>
+        <button
+          type="button"
+          disabled={installing}
+          onClick={() => {
+            setInstalling(true);
+            mcpInstallClaude()
+              .then(() =>
+                toastSuccess(
+                  "Added to Claude Code (restart Claude Code sessions to load it)",
+                ),
+              )
+              .catch((e) =>
+                toastError("Add to Claude Code failed", asIpcError(e).message),
+              )
+              .finally(() => setInstalling(false));
+          }}
+        >
+          {installing ? "Adding…" : "Add to Claude Code"}
+        </button>
+        <button type="button" onClick={() => void copy(command, "Command")}>
+          Copy claude mcp add command
+        </button>
+      </div>
+    </section>
+  );
+}
+
 const BACKUP_FILTER = [{ name: "Selene Backup", extensions: ["json"] }];
 
 async function exportBackup(): Promise<void> {
@@ -280,18 +448,20 @@ export function SettingsModal({
     <Modal open={open} title="Settings" onClose={onClose} width={520}>
       {/* ── Tab navigation ────────────────────────────────────────────── */}
       <div className={styles.tabList} role="tablist">
-        {(["general", "csv", "multiTarget", "backup"] as Tab[]).map((tab) => (
-          <button
-            key={tab}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === tab}
-            className={`${styles.tab} ${activeTab === tab ? styles.tabActive : ""}`}
-            onClick={() => setActiveTab(tab)}
-          >
-            {TAB_LABELS[tab]}
-          </button>
-        ))}
+        {(["general", "csv", "multiTarget", "mcp", "backup"] as Tab[]).map(
+          (tab) => (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab}
+              className={`${styles.tab} ${activeTab === tab ? styles.tabActive : ""}`}
+              onClick={() => setActiveTab(tab)}
+            >
+              {TAB_LABELS[tab]}
+            </button>
+          ),
+        )}
       </div>
 
       {/* ── General tab ───────────────────────────────────────────────── */}
@@ -695,6 +865,12 @@ export function SettingsModal({
               }
             />
           </section>
+        </div>
+      )}
+
+      {activeTab === "mcp" && (
+        <div key="mcp" className={styles.tabPanel} role="tabpanel">
+          <McpPanel />
         </div>
       )}
 

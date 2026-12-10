@@ -23,6 +23,7 @@
 
 mod csv;
 mod json;
+pub use json::cell_to_json;
 mod xlsx;
 
 use std::path::Path;

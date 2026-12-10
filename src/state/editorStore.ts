@@ -48,6 +48,9 @@ export interface ResultState {
    * the whole document, not what the grid is showing.
    */
   sql: string;
+  /** Connection/database this run executed against (not the tab's current ones). */
+  connectionId: string | null;
+  database: string | null;
   /**
    * Stable id for this run, assigned at reset/start and never cleared. Used to
    * key the grid so a *new* query resets the virtualizer while appends within
@@ -134,6 +137,8 @@ function emptyResult(): ResultState {
   return {
     status: "idle",
     sql: "",
+    connectionId: null,
+    database: null,
     runId: nextRunId(),
     queryId: null,
     resultSets: [],
@@ -459,17 +464,22 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   // the run looked like nothing was happening. `startedAt` is stamped here too,
   // so the timer covers the whole run including that wait.
   resetResult: (id, sql) =>
-    set((state) => ({
-      results: {
-        ...state.results,
-        [id]: {
-          ...emptyResult(),
-          sql,
-          status: "running",
-          startedAt: Date.now(),
+    set((state) => {
+      const tab = state.tabs.find((t) => t.id === id);
+      return {
+        results: {
+          ...state.results,
+          [id]: {
+            ...emptyResult(),
+            sql,
+            connectionId: tab?.connectionId ?? null,
+            database: tab?.currentDatabase ?? null,
+            status: "running",
+            startedAt: Date.now(),
+          },
         },
-      },
-    })),
+      };
+    }),
 
   resultStarted: (id, queryId) =>
     // Non-destructive: `resetResult` already cleared the slot before the channel

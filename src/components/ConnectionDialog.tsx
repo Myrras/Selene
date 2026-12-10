@@ -12,7 +12,7 @@ import { useState } from "react";
 
 import { connectionSave, connectionTest } from "../ipc/commands";
 import { asIpcError } from "../ipc/types";
-import type { ConnectionSpec, DriverId } from "../ipc/types";
+import type { ConnectionSpec, DriverId, McpAccess } from "../ipc/types";
 import { DRIVERS, driverDefaultPort, driverLabel } from "../lib/driverMeta";
 import { useSettingsStore } from "../state/settingsStore";
 import { toastError, toastSuccess } from "../state/toastStore";
@@ -45,6 +45,9 @@ interface FormState {
   authSource: string;
   readOnly: boolean;
   trustCert: boolean;
+  mcpRead: boolean;
+  mcpRun: boolean;
+  mcpWrite: boolean;
 }
 
 function specToForm(spec: ConnectionSpec | null): FormState {
@@ -72,6 +75,20 @@ function specToForm(spec: ConnectionSpec | null): FormState {
       spec?.auth.method === "scram_login" ? (spec.auth.auth_source ?? "") : "",
     readOnly: spec?.read_only ?? defaultReadOnly,
     trustCert: spec?.tls.trust_server_certificate ?? false,
+    mcpRead: spec?.mcp?.read_results ?? false,
+    mcpRun: spec?.mcp?.run_queries ?? false,
+    mcpWrite: spec?.mcp?.allow_writes ?? false,
+  };
+}
+
+/** Writes need query access and a non-read-only connection. */
+const canMcpWrite = (f: FormState) => f.mcpRun && !f.readOnly;
+
+function mcpOf(f: FormState): McpAccess {
+  return {
+    read_results: f.mcpRead,
+    run_queries: f.mcpRun,
+    allow_writes: canMcpWrite(f) && f.mcpWrite,
   };
 }
 
@@ -130,6 +147,7 @@ export function ConnectionDialog({
         auth: { method: "none" },
         tls: { encrypt: true, trust_server_certificate: false },
         read_only: form.readOnly,
+        mcp: mcpOf(form),
       };
     }
 
@@ -160,6 +178,7 @@ export function ConnectionDialog({
             },
         tls: { encrypt: true, trust_server_certificate: form.trustCert },
         read_only: form.readOnly,
+        mcp: mcpOf(form),
       };
     }
 
@@ -177,6 +196,7 @@ export function ConnectionDialog({
       auth: { method: "sql_login", username: form.username.trim() },
       tls: { encrypt: true, trust_server_certificate: form.trustCert },
       read_only: form.readOnly,
+      mcp: mcpOf(form),
     };
   }
 
@@ -512,6 +532,40 @@ export function ConnectionDialog({
               </span>
             </label>
           )}
+        </div>
+        <div className={styles.toggles}>
+          <label className={styles.toggle}>
+            <input
+              type="checkbox"
+              checked={form.mcpRead}
+              onChange={(e) => field("mcpRead", e.target.checked)}
+            />
+            <span>Let MCP read results</span>
+          </label>
+          <label className={styles.toggle}>
+            <input
+              type="checkbox"
+              checked={form.mcpRun}
+              onChange={(e) => field("mcpRun", e.target.checked)}
+            />
+            <span>Let MCP run queries</span>
+          </label>
+          <label className={`${styles.toggle} ${styles.indent}`}>
+            <input
+              type="checkbox"
+              checked={canMcpWrite(form) && form.mcpWrite}
+              disabled={!canMcpWrite(form)}
+              onChange={(e) => field("mcpWrite", e.target.checked)}
+            />
+            <span>
+              Allow write queries
+              {!canMcpWrite(form) && (
+                <small>
+                  Needs &quot;run queries&quot; and a non-read-only connection.
+                </small>
+              )}
+            </span>
+          </label>
         </div>
         {/* Submit on Enter without a visible default button. */}
         <button type="submit" className="visually-hidden" tabIndex={-1}>
