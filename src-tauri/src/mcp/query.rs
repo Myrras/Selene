@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rmcp::handler::server::wrapper::Parameters;
@@ -185,9 +185,6 @@ struct CachedResult {
     connection_id: String,
     connection_name: String,
     database: Option<String>,
-    /// Unix ms; kept for diagnostics.
-    #[allow(dead_code)]
-    at: u64,
     sets: Vec<SetOut>,
 }
 
@@ -498,15 +495,11 @@ impl SeleneMcp {
         // A failed run without sets has nothing to page.
         let result_id = (!sink.sets.is_empty()).then(|| {
             let id = uuid::Uuid::new_v4().to_string();
-            let at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64);
             let entry = Arc::new(CachedResult {
                 id: id.clone(),
                 connection_id: spec.id.clone(),
                 connection_name: spec.name.clone(),
                 database: database.clone(),
-                at,
                 sets: std::mem::take(&mut sink.sets),
             });
             cache_push(&mut CACHE.lock().expect("mcp cache lock"), entry);
@@ -757,7 +750,6 @@ mod tests {
                     connection_id: "c".into(),
                     connection_name: "C".into(),
                     database: None,
-                    at: 0,
                     sets: vec![],
                 }),
             );
