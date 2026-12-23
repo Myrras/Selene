@@ -10,6 +10,11 @@ when it merges.
 
 ## [Unreleased]
 
+### Fixed
+
+- macOS no longer reports the downloaded app as "damaged". The app is still not
+  notarized: allow it once via System Settings → Privacy & Security → Open Anyway.
+
 ## [1.5.0] - 2026-11-13
 
 ### Added
