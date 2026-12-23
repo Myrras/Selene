@@ -10,6 +10,8 @@ when it merges.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-23
+
 ### Fixed
 
 - macOS no longer reports the downloaded app as "damaged". The app is still not
