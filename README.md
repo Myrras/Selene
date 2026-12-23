@@ -6,6 +6,12 @@ A modern desktop **SQL editor** (Rust + Tauri), Microsoft SQL Server first.
 **Stack:** Tauri 2 · React + TS + Vite · `tiberius` (MSSQL) · `keyring`.
 Rust does all DB/query/export logic; the web layer is presentation only.
 
+## Install on macOS
+
+The released app is not notarized. On first launch macOS blocks it: allow it once via System Settings → Privacy & Security → Open Anyway.
+
+Copies of v1.5.0 and older are reported as "damaged"; run `xattr -cr /Applications/Selene.app` on those.
+
 ## Quick start
 
 Prereqs: Rust (stable), Node 20+, pnpm, [`just`](https://github.com/casey/just), and a clone of `Myrras/rust-base` symlinked as `~/.rust-base` (provides the shared recipes such as `just dev`, `just build`, `just ci`, and the version scripts; see `just --list`).
